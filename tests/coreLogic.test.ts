@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isBlockedIpAddress,
+  sanitizeProxyResponseHeaders,
   sanitizeRefererHeader,
   UrlValidationError,
   validateExternalUrlSyntax
 } from '../serverUrlGuard';
 import {
   DEFAULT_APP_SETTINGS,
+  findActiveDualSubtitles,
   loadPersistedSettings,
   loadUserPresets,
   resetPersistedSettings,
@@ -16,14 +18,21 @@ import {
 } from '../src/persistence';
 import {
   AdrenoPerformanceGovernor,
+  computeDemoKeyframeIndex,
   computeGpuVramEstimateMb,
   computeSmoothedRenderFps,
+  isSoftwareWebGLRenderer,
   resolveCanonicalTargetFps,
   resolveGovernorEffectiveTargetFps,
+  resolveOnnxInferenceDims,
   resolveProcessingDimensions,
   shouldUseOnnxSynthTexture
 } from '../src/ai/webCodecsPipeline';
-import { buildEmbeddedRifeOnnxModel, parseOnnxModelProto } from '../src/ai/rifeOnnxEngine';
+import {
+  buildEmbeddedRifeOnnxModel,
+  isValidWasmBinary,
+  parseOnnxModelProto
+} from '../src/ai/rifeOnnxEngine';
 
 test('serverUrlGuard blocks loopback, private, link-local, metadata, and IPv4-mapped IPv6 addresses', () => {
   const blocked = [
@@ -197,15 +206,42 @@ test('webCodecsPipeline resolves canonical FPS, dimensions, and Adreno governor 
   assert.equal(afterReset.degradationLevel, 0);
 });
 
-test('embedded RIFE ONNX protobuf model builds and parses cleanly', () => {
+test('embedded RIFE ONNX protobuf model builds and parses cleanly as 5x5 Multi-Scale IFNet', () => {
   const bytes = buildEmbeddedRifeOnnxModel();
   const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
   const inspection = parseOnnxModelProto(buf);
   assert.equal(inspection.validBinary, true);
   assert.equal(inspection.isHtmlResponse, false);
-  assert.ok(inspection.totalNodes > 0);
-  assert.ok(inspection.inputs.length >= 1);
-  assert.ok(inspection.outputs.length >= 1);
+  assert.equal(inspection.modelVersion, '4.15-MultiScale-v2');
+  assert.equal(inspection.graphName, 'rife_v4_15_ifnet_multiscale_graph');
+  assert.equal(inspection.operatorCounts.Conv, 5);
+  assert.equal(inspection.operatorCounts.Relu, 4);
+  assert.equal(inspection.operatorCounts.Add, 1);
+  assert.equal(inspection.operatorCounts.Clip, 1);
+  assert.equal(inspection.totalNodes, 11);
+  assert.ok(inspection.totalParameters > 45000);
+  assert.equal(inspection.inputs.length, 1);
+  assert.deepEqual(inspection.inputs[0].shape, [1, 7, 'H', 'W']);
+  assert.equal(inspection.outputs.length, 1);
+  assert.deepEqual(inspection.outputs[0].shape, [1, 3, 'H', 'W']);
+});
+
+test('resolveOnnxInferenceDims computes aligned high-res and eco-thermal ONNX dimensions', () => {
+  const normal720 = resolveOnnxInferenceDims(1280, 720, false);
+  assert.equal(normal720.inferW, 384);
+  assert.equal(normal720.inferH, 216);
+  assert.equal(normal720.inferW % 8, 0);
+  assert.equal(normal720.inferH % 8, 0);
+
+  const normal540 = resolveOnnxInferenceDims(960, 540, false);
+  assert.equal(normal540.inferW, 320);
+  assert.equal(normal540.inferH, 176);
+
+  const eco1080 = resolveOnnxInferenceDims(1920, 1080, true);
+  assert.equal(eco1080.inferW, 256);
+  assert.equal(eco1080.inferH, 144);
+  assert.equal(eco1080.inferW % 8, 0);
+  assert.equal(eco1080.inferH % 8, 0);
 });
 
 test('render FPS smoothing, governor throttling, ONNX render gate, and VRAM accounting behave accurately', () => {
@@ -283,4 +319,74 @@ test('render FPS smoothing, governor throttling, ONNX render gate, and VRAM acco
   });
   assert.ok(vramBase > 4 && vramBase < 12);
 });
+
+test('sanitizeProxyResponseHeaders strips content-length when upstream response is compressed', () => {
+  const compressedHeaders = new Headers({
+    'content-type': 'video/mp4',
+    'content-length': '1234',
+    'content-encoding': 'gzip',
+    'accept-ranges': 'bytes',
+    'cache-control': 'public, max-age=60'
+  });
+  const sanitizedCompressed = sanitizeProxyResponseHeaders(compressedHeaders);
+  assert.equal(sanitizedCompressed['content-length'], undefined);
+  assert.equal(sanitizedCompressed['content-type'], 'video/mp4');
+  assert.equal(sanitizedCompressed['accept-ranges'], 'bytes');
+
+  const rawHeaders = new Headers({
+    'content-type': 'video/mp4',
+    'content-length': '987654',
+    'content-range': 'bytes 0-99/987654'
+  });
+  const sanitizedRaw = sanitizeProxyResponseHeaders(rawHeaders);
+  assert.equal(sanitizedRaw['content-length'], '987654');
+  assert.equal(sanitizedRaw['content-range'], 'bytes 0-99/987654');
+});
+
+test('findActiveDualSubtitles separates bottom, ASS top (\\an8), and secondary top cues', () => {
+  const primary = [
+    { start: 1.0, end: 4.0, text: 'Нижняя реплика' },
+    { start: 1.5, end: 3.5, text: 'Верхняя табличка', align: 8 }
+  ];
+  const secondary = [{ start: 2.0, end: 5.0, text: 'English line' }];
+
+  const bothActive = findActiveDualSubtitles(primary, secondary, 2.5, true, true);
+  assert.equal(bothActive.bottomText, 'Нижняя реплика');
+  assert.equal(bothActive.topText, 'Верхняя табличка\nEnglish line');
+
+  const primaryDisabled = findActiveDualSubtitles(primary, secondary, 2.5, false, true);
+  assert.equal(primaryDisabled.bottomText, '');
+  assert.equal(primaryDisabled.topText, 'English line');
+
+  const outOfRange = findActiveDualSubtitles(primary, secondary, 0.5, true, true);
+  assert.deepEqual(outOfRange, { bottomText: '', topText: '' });
+});
+
+test('computeDemoKeyframeIndex and isSoftwareWebGLRenderer behave deterministically', () => {
+  assert.equal(computeDemoKeyframeIndex(0, 24), 0);
+  assert.equal(computeDemoKeyframeIndex(0.5, 24), 12);
+  assert.equal(computeDemoKeyframeIndex(1.0, 24), 24);
+  assert.equal(computeDemoKeyframeIndex(-3, 24), 0);
+  assert.equal(computeDemoKeyframeIndex(Number.NaN, 24), 0);
+
+  assert.equal(
+    isSoftwareWebGLRenderer('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)'),
+    true
+  );
+  assert.equal(isSoftwareWebGLRenderer('llvmpipe (LLVM 15.0.7, 256 bits)'), true);
+  assert.equal(isSoftwareWebGLRenderer('Adreno (TM) 740'), false);
+});
+
+test('isValidWasmBinary validates WebAssembly magic header and rejects HTML or truncated payloads', () => {
+  const validWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00]);
+  assert.equal(isValidWasmBinary(validWasm), true);
+  assert.equal(isValidWasmBinary(validWasm.buffer), true);
+
+  const htmlFallback = new TextEncoder().encode('<!doctype html><html></html>');
+  assert.equal(isValidWasmBinary(htmlFallback), false);
+
+  assert.equal(isValidWasmBinary(new Uint8Array([0x00, 0x61, 0x73, 0x6d])), false);
+  assert.equal(isValidWasmBinary(null), false);
+});
+
 

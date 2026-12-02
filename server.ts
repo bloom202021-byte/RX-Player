@@ -1,10 +1,13 @@
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 import {
   assertSafePublicUrl,
   safeExternalFetch,
+  sanitizeProxyResponseHeaders,
   sanitizeRefererHeader,
   UrlValidationError,
   validateExternalUrlSyntax
@@ -300,7 +303,56 @@ async function startServer() {
   app.use(express.json());
 
   // 0. Serve exact version-matched ONNX Runtime Web WASM & WebGPU JSEP binaries from node_modules
-  const ortDistPath = path.join(process.cwd(), 'node_modules', 'onnxruntime-web', 'dist');
+  const ortDistPath = path.resolve(process.cwd(), 'node_modules', 'onnxruntime-web', 'dist');
+  const ortGzipCache = new Map<string, Buffer>();
+  app.use('/ort-wasm', (req, res, next) => {
+    if (
+      req.method !== 'GET' ||
+      req.headers.range ||
+      !/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))
+    ) {
+      next();
+      return;
+    }
+    const cleanRel = req.path.replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('/') || cleanRel.includes('\\') || cleanRel.includes('..')) {
+      next();
+      return;
+    }
+    if (!cleanRel.endsWith('.wasm') && !cleanRel.endsWith('.mjs') && !cleanRel.endsWith('.js')) {
+      next();
+      return;
+    }
+    const resolvedFile = path.resolve(ortDistPath, cleanRel);
+    if (!resolvedFile.startsWith(ortDistPath + path.sep)) {
+      next();
+      return;
+    }
+    try {
+      let gz = ortGzipCache.get(resolvedFile);
+      if (!gz) {
+        if (!fs.existsSync(resolvedFile)) {
+          next();
+          return;
+        }
+        const raw = fs.readFileSync(resolvedFile);
+        gz = zlib.gzipSync(raw, { level: 6 });
+        ortGzipCache.set(resolvedFile, gz);
+      }
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader(
+        'Content-Type',
+        cleanRel.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
+      );
+      res.setHeader('Content-Length', String(gz.length));
+      res.status(200).send(gz);
+    } catch {
+      next();
+    }
+  });
   app.use(
     '/ort-wasm',
     express.static(ortDistPath, {
@@ -862,16 +914,9 @@ async function startServer() {
         return;
       }
 
-      const forwardHeaders = [
-        'content-type',
-        'content-length',
-        'content-range',
-        'accept-ranges',
-        'cache-control'
-      ];
-      for (const h of forwardHeaders) {
-        const val = upstream.headers.get(h);
-        if (val) res.setHeader(h, val);
+      const safeForwardHeaders = sanitizeProxyResponseHeaders(upstream.headers);
+      for (const [h, val] of Object.entries(safeForwardHeaders)) {
+        res.setHeader(h, val);
       }
 
       if (!upstream.body) {
@@ -942,7 +987,7 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*all', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

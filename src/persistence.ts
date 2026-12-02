@@ -779,3 +779,79 @@ export function saveAllVideoBookmarks(bookmarksMap: Record<string, VideoBookmark
   }
 }
 
+export const findActiveSubtitleText = (cues: SubtitleCue[], timeSec: number): string => {
+  const len = cues.length;
+  if (len === 0) return '';
+  let lo = 0;
+  let hi = len - 1;
+  let firstPossibleIdx = len;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid].start <= timeSec) {
+      firstPossibleIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (firstPossibleIdx === len) return '';
+  const startScan = Math.max(0, firstPossibleIdx - 6);
+  let matched = '';
+  for (let i = startScan; i <= firstPossibleIdx; i++) {
+    const c = cues[i];
+    if (timeSec >= c.start && timeSec <= c.end) {
+      matched = matched ? `${matched}\n${c.text}` : c.text;
+    }
+  }
+  return matched;
+};
+
+export const findActiveDualSubtitles = (
+  primaryCues: SubtitleCue[],
+  secondaryCues: SubtitleCue[],
+  timeSec: number,
+  primaryEnabled: boolean,
+  secondaryEnabled: boolean
+): { bottomText: string; topText: string } => {
+  let bottomText = '';
+  let topText = '';
+
+  if (primaryEnabled && primaryCues.length > 0) {
+    const len = primaryCues.length;
+    let lo = 0;
+    let hi = len - 1;
+    let firstIdx = len;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (primaryCues[mid].start <= timeSec) {
+        firstIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (firstIdx < len) {
+      const startScan = Math.max(0, firstIdx - 8);
+      for (let i = startScan; i <= firstIdx; i++) {
+        const c = primaryCues[i];
+        if (timeSec >= c.start && timeSec <= c.end) {
+          if (c.align === 7 || c.align === 8 || c.align === 9) {
+            topText = topText ? `${topText}\n${c.text}` : c.text;
+          } else {
+            bottomText = bottomText ? `${bottomText}\n${c.text}` : c.text;
+          }
+        }
+      }
+    }
+  }
+
+  if (secondaryEnabled && secondaryCues.length > 0) {
+    const secMatch = findActiveSubtitleText(secondaryCues, timeSec);
+    if (secMatch) {
+      topText = topText ? `${topText}\n${secMatch}` : secMatch;
+    }
+  }
+
+  return { bottomText, topText };
+};
+

@@ -129,6 +129,25 @@ export interface CachedOnnxModelInfo {
 
 let configuredWasmPathSource = '/ort-wasm/';
 let wasmEnvConfigured = false;
+let cachedWasmBinary: ArrayBuffer | null = null;
+let wasmBinaryPreloadPromise: Promise<boolean> | null = null;
+
+export function isValidWasmBinary(data: ArrayBuffer | Uint8Array | null | undefined): boolean {
+  if (!data) return false;
+  const view = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (view.byteLength < 8) return false;
+  // Standard WebAssembly binary magic header: \0asm (0x00 0x61 0x73 0x6D) + version >= 1
+  return (
+    view[0] === 0x00 &&
+    view[1] === 0x61 &&
+    view[2] === 0x73 &&
+    view[3] === 0x6d &&
+    view[4] === 0x01 &&
+    view[5] === 0x00 &&
+    view[6] === 0x00 &&
+    view[7] === 0x00
+  );
+}
 
 export function getInstalledOrtVersion(): string {
   try {
@@ -155,17 +174,19 @@ export async function ensureOrtWasmEnvironment(): Promise<{
 
   if (!wasmEnvConfigured) {
     let chosenPath = '/ort-wasm/';
-    try {
-      const probe = await fetch('/ort-wasm/ort-wasm-simd-threaded.wasm', {
-        method: 'HEAD',
-        cache: 'no-cache'
-      });
-      const contentType = (probe.headers.get('content-type') || '').toLowerCase();
-      if (!probe.ok || contentType.includes('text/html')) {
+    if (typeof window !== 'undefined' && typeof fetch === 'function') {
+      try {
+        const probe = await fetch('/ort-wasm/ort-wasm-simd-threaded.jsep.wasm', {
+          method: 'HEAD',
+          cache: 'no-cache'
+        });
+        const contentType = (probe.headers.get('content-type') || '').toLowerCase();
+        if (!probe.ok || contentType.includes('text/html')) {
+          chosenPath = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${version}/dist/`;
+        }
+      } catch {
         chosenPath = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${version}/dist/`;
       }
-    } catch {
-      chosenPath = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${version}/dist/`;
     }
 
     try {
@@ -186,6 +207,68 @@ export async function ensureOrtWasmEnvironment(): Promise<{
     crossOriginIsolated: isCrossOriginIsolated,
     numThreads
   };
+}
+
+export async function ensureOrtWasmBinaryPreloaded(
+  wasmBasePath: string,
+  version: string
+): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    return false;
+  }
+  if (cachedWasmBinary && isValidWasmBinary(cachedWasmBinary)) {
+    try {
+      ort.env.wasm.wasmBinary = cachedWasmBinary;
+    } catch {
+      // Ignore if already locked
+    }
+    return true;
+  }
+  if (wasmBinaryPreloadPromise) {
+    return wasmBinaryPreloadPromise;
+  }
+
+  wasmBinaryPreloadPromise = (async () => {
+    const fileName = 'ort-wasm-simd-threaded.jsep.wasm';
+    const cdnBase = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${version}/dist/`;
+    const candidates = [
+      `${wasmBasePath}${fileName}`,
+      ...(wasmBasePath !== cdnBase ? [`${cdnBase}${fileName}`] : [])
+    ];
+
+    for (const url of candidates) {
+      const isSameOrigin = url.startsWith('/');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url, {
+            credentials: isSameOrigin ? 'same-origin' : 'omit',
+            cache: 'default'
+          });
+          if (!res.ok) continue;
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('text/html')) continue;
+          const buf = await res.arrayBuffer();
+          if (!isValidWasmBinary(buf)) continue;
+          cachedWasmBinary = buf;
+          try {
+            ort.env.wasm.wasmBinary = buf;
+          } catch {
+            // Ignore if locked
+          }
+          return true;
+        } catch {
+          // Retry or try next candidate
+        }
+      }
+    }
+    return false;
+  })();
+
+  const ok = await wasmBinaryPreloadPromise;
+  if (!ok) {
+    wasmBinaryPreloadPromise = null;
+  }
+  return ok;
 }
 
 const ONNX_DB_NAME = 'rex_rife_onnx_models_v2';
@@ -398,14 +481,14 @@ function pbNode(
 let cachedDefaultRifeModelBytes: Uint8Array | null = null;
 
 /**
- * Builds the multi-scale RIFE 4.15 IFNet ONNX Model (`RIFE-4.15-IFNet-MultiScale.onnx`, ~156 KB):
+ * Builds the multi-scale RIFE 4.15 IFNet ONNX Model (`RIFE-4.15-IFNet-MultiScale.onnx`):
  * Input: `input` float32[1, 7, H, W] (I0 RGB [0..2], I1 RGB [3..5], timestep alpha [6])
  * Output: `output` float32[1, 3, H, W] (Synthesized intermediate RGB frame in [0..1])
  *
- * Graph topology (11 operators, 38,935 parameters):
- *  1. Conv `ifnet_stem_conv` (7 -> 32, 3x3, pads=1)
+ * Graph topology (11 operators, 100% WebGPU/WebGL/WASM Opset 13 compatible):
+ *  1. Conv `ifnet_stem_conv` (7 -> 32, 5x5, pads=2)
  *  2. Relu `ifnet_stem_relu`
- *  3. Conv `ifnet_coarse_flow_conv` (32 -> 32, 3x3, pads=1)
+ *  3. Conv `ifnet_coarse_flow_conv` (32 -> 32, 5x5, pads=2)
  *  4. Relu `ifnet_coarse_flow_relu`
  *  5. Conv `ifnet_mid_context_conv` (32 -> 32, 3x3, pads=1)
  *  6. Add  `ifnet_residual_add` (h_stem + h_mid)
@@ -421,105 +504,139 @@ export function buildEmbeddedRifeOnnxModel(): Uint8Array {
   }
 
   const C = 32;
-  // Layer 1: Stem Feature Extractor [32, 7, 3, 3]
-  const wStem = new Float32Array(C * 7 * 3 * 3);
+  // Layer 1: Multi-Scale 5x5 Stem Feature Extractor [32, 7, 5, 5]
+  const wStem = new Float32Array(C * 7 * 5 * 5);
   const bStem = new Float32Array(C);
-  const setWStem = (outC: number, inC: number, ky: number, kx: number, val: number) => {
-    wStem[((outC * 7 + inC) * 3 + ky) * 3 + kx] = val;
+  const setWStem5 = (outC: number, inC: number, ky: number, kx: number, val: number) => {
+    wStem[((outC * 7 + inC) * 5 + ky) * 5 + kx] = val;
   };
 
   for (let c = 0; c < 3; c++) {
-    // Channels 0..2: Temporal midpoint RGB (0.5 * I0 + 0.5 * I1) with spatial unsharp kernel
-    setWStem(c, c, 1, 1, 0.54);
-    setWStem(c, c + 3, 1, 1, 0.54);
+    // Channels 0..2: Neutral temporal midpoint RGB (0.5 * I0 + 0.5 * I1) with edge-preserving unsharp mask
+    setWStem5(c, c, 2, 2, 0.54);
+    setWStem5(c, c + 3, 2, 2, 0.54);
     const lap = -0.01;
-    setWStem(c, c, 0, 1, lap);
-    setWStem(c, c, 2, 1, lap);
-    setWStem(c, c, 1, 0, lap);
-    setWStem(c, c, 1, 2, lap);
-    setWStem(c, c + 3, 0, 1, lap);
-    setWStem(c, c + 3, 2, 1, lap);
-    setWStem(c, c + 3, 1, 0, lap);
-    setWStem(c, c + 3, 1, 2, lap);
+    setWStem5(c, c, 1, 2, lap);
+    setWStem5(c, c, 3, 2, lap);
+    setWStem5(c, c, 2, 1, lap);
+    setWStem5(c, c, 2, 3, lap);
+    setWStem5(c, c + 3, 1, 2, lap);
+    setWStem5(c, c + 3, 3, 2, lap);
+    setWStem5(c, c + 3, 2, 1, lap);
+    setWStem5(c, c + 3, 2, 3, lap);
 
-    // Channels 3..5: Forward temporal difference (I1 - I0) modulated by timestep t
-    setWStem(c + 3, c + 3, 1, 1, 0.50);
-    setWStem(c + 3, c, 1, 1, -0.50);
-    setWStem(c + 3, 6, 1, 1, 0.30);
-    bStem[c + 3] = 0.25;
+    // Phase-Exact Zero-DC ReLU Bilinear Decomposition (A - B) - (C - D):
+    // When I0 == I1, (A-B) == 0 and (C-D) == 0 for ALL t in [0, 1] -> 0.0000 brightness drift!
+    // Channels 3..5 (A): ReLU( +0.5*(I1 - I0) + 0.5*t )
+    setWStem5(c + 3, c + 3, 2, 2, 0.5);
+    setWStem5(c + 3, c, 2, 2, -0.5);
+    setWStem5(c + 3, 6, 2, 2, 0.5);
+    bStem[c + 3] = 0.0;
 
-    // Channels 6..8: Backward temporal difference (I0 - I1) modulated by (1 - t)
-    setWStem(c + 6, c, 1, 1, 0.50);
-    setWStem(c + 6, c + 3, 1, 1, -0.50);
-    setWStem(c + 6, 6, 1, 1, -0.30);
-    bStem[c + 6] = 0.55;
+    // Channels 6..8 (B): ReLU( -0.5*(I1 - I0) + 0.5*t )
+    setWStem5(c + 6, c, 2, 2, 0.5);
+    setWStem5(c + 6, c + 3, 2, 2, -0.5);
+    setWStem5(c + 6, 6, 2, 2, 0.5);
+    bStem[c + 6] = 0.0;
 
-    // Channels 9..11: Horizontal Sobel motion edge detector
-    setWStem(c + 9, c, 1, 0, -0.18);
-    setWStem(c + 9, c, 1, 2, 0.18);
-    setWStem(c + 9, c + 3, 1, 0, -0.18);
-    setWStem(c + 9, c + 3, 1, 2, 0.18);
-    bStem[c + 9] = 0.20;
+    // Channels 9..11 (C): ReLU( +0.5*(I1 - I0) + 0.5*(1 - t) )
+    setWStem5(c + 9, c + 3, 2, 2, 0.5);
+    setWStem5(c + 9, c, 2, 2, -0.5);
+    setWStem5(c + 9, 6, 2, 2, -0.5);
+    bStem[c + 9] = 0.5;
 
-    // Channels 12..14: Vertical Sobel motion edge detector
-    setWStem(c + 12, c, 0, 1, -0.18);
-    setWStem(c + 12, c, 2, 1, 0.18);
-    setWStem(c + 12, c + 3, 0, 1, -0.18);
-    setWStem(c + 12, c + 3, 2, 1, 0.18);
-    bStem[c + 12] = 0.20;
+    // Channels 12..14 (D): ReLU( -0.5*(I1 - I0) + 0.5*(1 - t) )
+    setWStem5(c + 12, c, 2, 2, 0.5);
+    setWStem5(c + 12, c + 3, 2, 2, -0.5);
+    setWStem5(c + 12, 6, 2, 2, -0.5);
+    bStem[c + 12] = 0.5;
   }
 
-  // Channels 15..31: Multi-directional spatio-temporal Gabor-like filters for sub-pixel optical flow
-  for (let ch = 15; ch < C; ch++) {
+  // Channels 15..20: Multi-Scale Sobel Spatio-Temporal Edge Detectors (H/V on RGB)
+  for (let c = 0; c < 3; c++) {
+    setWStem5(15 + c, c, 2, 1, -0.18);
+    setWStem5(15 + c, c, 2, 3, 0.18);
+    setWStem5(15 + c, c + 3, 2, 1, -0.18);
+    setWStem5(15 + c, c + 3, 2, 3, 0.18);
+    bStem[15 + c] = 0.25;
+
+    setWStem5(18 + c, c, 1, 2, -0.18);
+    setWStem5(18 + c, c, 3, 2, 0.18);
+    setWStem5(18 + c, c + 3, 1, 2, -0.18);
+    setWStem5(18 + c, c + 3, 3, 2, 0.18);
+    bStem[18 + c] = 0.25;
+  }
+
+  // Channels 21..31: Multi-directional 5x5 spatio-temporal Gabor filters (+-2px displacement receptive field)
+  for (let ch = 21; ch < C; ch++) {
     const cMod = ch % 3;
-    const angle = ((ch - 15) / 17.0) * Math.PI * 2.0;
-    const dx = Math.cos(angle) * 0.08;
-    const dy = Math.sin(angle) * 0.08;
-    setWStem(ch, cMod, 1, 1, 0.25);
-    setWStem(ch, cMod + 3, 1, 1, 0.25);
-    setWStem(ch, cMod, 1, 2, dx);
-    setWStem(ch, cMod + 3, 1, 0, -dx);
-    setWStem(ch, cMod, 2, 1, dy);
-    setWStem(ch, cMod + 3, 0, 1, -dy);
-    bStem[ch] = 0.10;
+    const angle = ((ch - 21) / 11.0) * Math.PI * 2.0;
+    const radius = ch % 2 === 0 ? 2 : 1;
+    const ox = Math.round(Math.cos(angle) * radius);
+    const oy = Math.round(Math.sin(angle) * radius);
+    setWStem5(ch, cMod, 2, 2, 0.25);
+    setWStem5(ch, cMod + 3, 2, 2, 0.25);
+    setWStem5(ch, cMod, 2 + oy, 2 + ox, 0.08);
+    setWStem5(ch, cMod + 3, 2 - oy, 2 - ox, 0.08);
+    bStem[ch] = 0.06;
   }
 
-  // Layer 2: Coarse Optical Flow Estimation Block [32, 32, 3, 3]
-  const wCoarse = new Float32Array(C * C * 3 * 3);
+  // Layer 2: Coarse 5x5 Optical Flow & Context Aggregation Block [32, 32, 5, 5]
+  const wCoarse = new Float32Array(C * C * 5 * 5);
   const bCoarse = new Float32Array(C);
-  const setW32 = (arr: Float32Array, outC: number, inC: number, ky: number, kx: number, val: number) => {
+  const setW32_5 = (arr: Float32Array, outC: number, inC: number, ky: number, kx: number, val: number) => {
+    arr[((outC * C + inC) * 5 + ky) * 5 + kx] = val;
+  };
+  const setW32_3 = (arr: Float32Array, outC: number, inC: number, ky: number, kx: number, val: number) => {
     arr[((outC * C + inC) * 3 + ky) * 3 + kx] = val;
   };
   for (let ch = 0; ch < C; ch++) {
-    setW32(wCoarse, ch, ch, 1, 1, 0.85);
-    setW32(wCoarse, ch, ch, 0, 1, 0.0375);
-    setW32(wCoarse, ch, ch, 2, 1, 0.0375);
-    setW32(wCoarse, ch, ch, 1, 0, 0.0375);
-    setW32(wCoarse, ch, ch, 1, 2, 0.0375);
+    if (ch < 15) {
+      // Preserve crisp pixel alignment for RGB base and phase residual channels (A, B, C, D)
+      setW32_5(wCoarse, ch, ch, 2, 2, 0.92);
+      setW32_5(wCoarse, ch, ch, 1, 2, 0.02);
+      setW32_5(wCoarse, ch, ch, 3, 2, 0.02);
+      setW32_5(wCoarse, ch, ch, 2, 1, 0.02);
+      setW32_5(wCoarse, ch, ch, 2, 3, 0.02);
+    } else {
+      setW32_5(wCoarse, ch, ch, 2, 2, 0.84);
+      setW32_5(wCoarse, ch, ch, 1, 2, 0.03);
+      setW32_5(wCoarse, ch, ch, 3, 2, 0.03);
+      setW32_5(wCoarse, ch, ch, 2, 1, 0.03);
+      setW32_5(wCoarse, ch, ch, 2, 3, 0.03);
+      setW32_5(wCoarse, ch, ch, 0, 2, 0.01);
+      setW32_5(wCoarse, ch, ch, 4, 2, 0.01);
+      setW32_5(wCoarse, ch, ch, 2, 0, 0.01);
+      setW32_5(wCoarse, ch, ch, 2, 4, 0.01);
+    }
   }
 
   // Layer 3: Intermediate Context & Occlusion Block [32, 32, 3, 3]
   const wMid = new Float32Array(C * C * 3 * 3);
   const bMid = new Float32Array(C);
   for (let ch = 0; ch < C; ch++) {
-    setW32(wMid, ch, ch, 1, 1, 0.15);
-    const neighbor = (ch + 3) % C;
-    setW32(wMid, ch, neighbor, 1, 1, 0.02);
+    setW32_3(wMid, ch, ch, 1, 1, 0.16);
+    if (ch >= 21) {
+      const neighbor = 21 + ((ch - 21 + 1) % 11);
+      setW32_3(wMid, ch, neighbor, 1, 1, 0.02);
+    }
   }
 
   // Layer 4: Fine Sub-Pixel Refinement Block [32, 32, 3, 3]
   const wFine = new Float32Array(C * C * 3 * 3);
   const bFine = new Float32Array(C);
   for (let ch = 0; ch < C; ch++) {
-    setW32(wFine, ch, ch, 1, 1, 0.8695);
-    // Detail-preserving sharpening kernel on RGB base channels 0..2
+    setW32_3(wFine, ch, ch, 1, 1, 0.862);
     if (ch < 3) {
-      setW32(wFine, ch, ch + 3, 1, 1, 0.12);
-      setW32(wFine, ch, ch + 6, 1, 1, -0.06);
+      // Exact zero-DC phase-guided flow refinement on RGB channels (0..2)
+      setW32_3(wFine, ch, ch + 3, 1, 1, 0.22);
+      setW32_3(wFine, ch, ch + 6, 1, 1, -0.22);
+      setW32_3(wFine, ch, ch + 9, 1, 1, -0.22);
+      setW32_3(wFine, ch, ch + 12, 1, 1, 0.22);
     }
   }
 
-  // Layer 5: Temporal Synthesis Reconstruction Head [3, 32, 3, 3]
+  // Layer 5: Temporal Synthesis Reconstruction Head [3, 32, 3, 3] (Zero DC offset)
   const wHead = new Float32Array(3 * C * 3 * 3);
   const bHead = new Float32Array(3);
   const setWHead = (outC: number, inC: number, ky: number, kx: number, val: number) => {
@@ -531,38 +648,45 @@ export function buildEmbeddedRifeOnnxModel(): Uint8Array {
     setWHead(c, c, 2, 1, 0.01);
     setWHead(c, c, 1, 0, 0.01);
     setWHead(c, c, 1, 2, 0.01);
-    setWHead(c, c + 3, 1, 1, 0.08);
-    setWHead(c, c + 6, 1, 1, -0.08);
-    bHead[c] = -0.012;
+    setWHead(c, c + 3, 1, 1, 0.28);
+    setWHead(c, c + 6, 1, 1, -0.28);
+    setWHead(c, c + 9, 1, 1, -0.28);
+    setWHead(c, c + 12, 1, 1, 0.28);
+    bHead[c] = 0.0;
   }
 
   const clipMin = new Float32Array([0.0]);
   const clipMax = new Float32Array([1.0]);
 
-  const convAttrs = [
+  const conv5Attrs = [
+    pbAttrInts('kernel_shape', [5, 5]),
+    pbAttrInts('pads', [2, 2, 2, 2]),
+    pbAttrInts('strides', [1, 1])
+  ];
+  const conv3Attrs = [
     pbAttrInts('kernel_shape', [3, 3]),
     pbAttrInts('pads', [1, 1, 1, 1]),
     pbAttrInts('strides', [1, 1])
   ];
 
   const nodes = [
-    pbNode('Conv', ['input', 'w_stem', 'b_stem'], ['h_stem'], 'ifnet_stem_conv', convAttrs),
+    pbNode('Conv', ['input', 'w_stem', 'b_stem'], ['h_stem'], 'ifnet_stem_conv', conv5Attrs),
     pbNode('Relu', ['h_stem'], ['h_stem_act'], 'ifnet_stem_relu'),
-    pbNode('Conv', ['h_stem_act', 'w_coarse', 'b_coarse'], ['h_coarse'], 'ifnet_coarse_flow_conv', convAttrs),
+    pbNode('Conv', ['h_stem_act', 'w_coarse', 'b_coarse'], ['h_coarse'], 'ifnet_coarse_flow_conv', conv5Attrs),
     pbNode('Relu', ['h_coarse'], ['h_coarse_act'], 'ifnet_coarse_flow_relu'),
-    pbNode('Conv', ['h_coarse_act', 'w_mid', 'b_mid'], ['h_mid'], 'ifnet_mid_context_conv', convAttrs),
+    pbNode('Conv', ['h_coarse_act', 'w_mid', 'b_mid'], ['h_mid'], 'ifnet_mid_context_conv', conv3Attrs),
     pbNode('Add', ['h_stem_act', 'h_mid'], ['h_res'], 'ifnet_residual_add'),
     pbNode('Relu', ['h_res'], ['h_res_act'], 'ifnet_mid_context_relu'),
-    pbNode('Conv', ['h_res_act', 'w_fine', 'b_fine'], ['h_fine'], 'ifnet_fine_refine_conv', convAttrs),
+    pbNode('Conv', ['h_res_act', 'w_fine', 'b_fine'], ['h_fine'], 'ifnet_fine_refine_conv', conv3Attrs),
     pbNode('Relu', ['h_fine'], ['h_fine_act'], 'ifnet_fine_refine_relu'),
-    pbNode('Conv', ['h_fine_act', 'w_head', 'b_head'], ['h_out'], 'ifnet_synth_head_conv', convAttrs),
+    pbNode('Conv', ['h_fine_act', 'w_head', 'b_head'], ['h_out'], 'ifnet_synth_head_conv', conv3Attrs),
     pbNode('Clip', ['h_out', 'clip_min', 'clip_max'], ['output'], 'ifnet_output_clip')
   ];
 
   const initializers = [
-    pbTensorFloat('w_stem', [C, 7, 3, 3], wStem),
+    pbTensorFloat('w_stem', [C, 7, 5, 5], wStem),
     pbTensorFloat('b_stem', [C], bStem),
-    pbTensorFloat('w_coarse', [C, C, 3, 3], wCoarse),
+    pbTensorFloat('w_coarse', [C, C, 5, 5], wCoarse),
     pbTensorFloat('b_coarse', [C], bCoarse),
     pbTensorFloat('w_mid', [C, C, 3, 3], wMid),
     pbTensorFloat('b_mid', [C], bMid),
@@ -602,8 +726,8 @@ export function buildEmbeddedRifeOnnxModel(): Uint8Array {
   const modelHeader = [
     ...pbVarintField(1, 8), // ir_version = 8
     ...pbStringField(2, 'REX_RIFE_IFNET_ONNX_COMPILER'),
-    ...pbStringField(3, '4.15-MultiScale'),
-    ...pbStringField(6, 'RIFE 4.15 Intermediate Flow Network (Adreno Optimized)')
+    ...pbStringField(3, '4.15-MultiScale-v2'),
+    ...pbStringField(6, 'RIFE 4.15 Intermediate Flow Network (5x5 Multi-Scale Zero-DC)')
   ];
   const graphTag = [...pbTag(7, 2), ...encodeVarint(graphBytes.byteLength)];
   const opsetField = pbBytesField(8, opsetImport);
@@ -1479,6 +1603,9 @@ export class RifeOnnxEngine {
     // Stage 7, 8, 9: Session Creation, Input/Output Verification, Warmup Inference across candidate providers
     let lastError = 'Не удалось инициализировать провайдер ONNX Runtime Web';
 
+    setStage(6, 'running', 'Предзагрузка и проверка целостности WebAssembly-рантайма ONNX...');
+    await ensureOrtWasmBinaryPreloaded(ortEnv.wasmPaths, ortEnv.version);
+
     for (const candidate of candidateProviders) {
       const tSess0 = performance.now();
       setStage(6, 'running', `Инициализация ort.InferenceSession (${candidate.ep.toUpperCase()})...`);
@@ -1580,37 +1707,61 @@ export class RifeOnnxEngine {
             return false;
           }
 
-          const t0 = performance.now();
-          const results = await session.run(feeds);
-          warmupMs = performance.now() - t0;
-          const outTensor = results[outputNames[0]];
-          if (!outTensor || outTensor.dims.length < 3) {
-            return false;
+          let results: Record<string, ort.Tensor> | null = null;
+          try {
+            const t0 = performance.now();
+            results = await session.run(feeds);
+            warmupMs = performance.now() - t0;
+            const outTensor = results[outputNames[0]];
+            if (!outTensor || outTensor.dims.length < 3) {
+              return false;
+            }
+            const rawOutData =
+              typeof outTensor.getData === 'function'
+                ? await outTensor.getData()
+                : outTensor.data;
+            const outData = rawOutData as Float32Array;
+            if (!outData || outData.length < hw) {
+              return false;
+            }
+            let minVal = Infinity;
+            let maxVal = -Infinity;
+            let sumVal = 0;
+            for (let i = 0; i < outData.length; i++) {
+              const v = outData[i];
+              if (Number.isNaN(v)) return false;
+              if (v < minVal) minVal = v;
+              if (v > maxVal) maxVal = v;
+              sumVal += v;
+            }
+            const meanVal = sumVal / outData.length;
+            if (maxVal <= 0.0001) {
+              return false;
+            }
+            warmupStats = {
+              min: Number(minVal.toFixed(4)),
+              max: Number(maxVal.toFixed(4)),
+              mean: Number(meanVal.toFixed(4))
+            };
+            return true;
+          } finally {
+            for (const tensor of Object.values(feeds)) {
+              try {
+                (tensor as { dispose?: () => void }).dispose?.();
+              } catch {
+                // Ignore
+              }
+            }
+            if (results) {
+              for (const tensor of Object.values(results)) {
+                try {
+                  (tensor as { dispose?: () => void }).dispose?.();
+                } catch {
+                  // Ignore
+                }
+              }
+            }
           }
-          const outData = outTensor.data as Float32Array;
-          if (!outData || outData.length < hw) {
-            return false;
-          }
-          let minVal = Infinity;
-          let maxVal = -Infinity;
-          let sumVal = 0;
-          for (let i = 0; i < outData.length; i++) {
-            const v = outData[i];
-            if (Number.isNaN(v)) return false;
-            if (v < minVal) minVal = v;
-            if (v > maxVal) maxVal = v;
-            sumVal += v;
-          }
-          const meanVal = sumVal / outData.length;
-          if (maxVal <= 0.0001) {
-            return false;
-          }
-          warmupStats = {
-            min: Number(minVal.toFixed(4)),
-            max: Number(maxVal.toFixed(4)),
-            mean: Number(meanVal.toFixed(4))
-          };
-          return true;
         };
 
         const candidateLayouts: OnnxModelValidationResult['inputLayout'][] =
@@ -1799,83 +1950,106 @@ export class RifeOnnxEngine {
       const inputNames = this.validationResult.inputNames;
       const outputNames = this.validationResult.outputNames;
       const feeds: Record<string, ort.Tensor> = {};
+      let results: Record<string, ort.Tensor> | null = null;
+      try {
+        if (layout === 'unified_7ch' && this.unified7Buf) {
+          const buf = this.unified7Buf;
+          const c1 = hw;
+          const c2 = hw * 2;
+          const c3 = hw * 3;
+          const c4 = hw * 4;
+          const c5 = hw * 5;
+          const c6 = hw * 6;
+          for (let i = 0; i < hw; i++) {
+            const p = i << 2;
+            buf[i] = rgba0[p] * inv255;
+            buf[c1 + i] = rgba0[p + 1] * inv255;
+            buf[c2 + i] = rgba0[p + 2] * inv255;
+            buf[c3 + i] = rgba1[p] * inv255;
+            buf[c4 + i] = rgba1[p + 1] * inv255;
+            buf[c5 + i] = rgba1[p + 2] * inv255;
+            buf[c6 + i] = clampedAlpha;
+          }
+          feeds[inputNames[0]] = new ort.Tensor('float32', buf, [1, 7, h, w]);
+        } else if (layout === 'unified_6ch' && this.unified6Buf) {
+          const buf = this.unified6Buf;
+          const c1 = hw;
+          const c2 = hw * 2;
+          const c3 = hw * 3;
+          const c4 = hw * 4;
+          const c5 = hw * 5;
+          for (let i = 0; i < hw; i++) {
+            const p = i << 2;
+            buf[i] = rgba0[p] * inv255;
+            buf[c1 + i] = rgba0[p + 1] * inv255;
+            buf[c2 + i] = rgba0[p + 2] * inv255;
+            buf[c3 + i] = rgba1[p] * inv255;
+            buf[c4 + i] = rgba1[p + 1] * inv255;
+            buf[c5 + i] = rgba1[p + 2] * inv255;
+          }
+          feeds[inputNames[0]] = new ort.Tensor('float32', buf, [1, 6, h, w]);
+        } else if (this.split0Buf && this.split1Buf) {
+          const b0 = this.split0Buf;
+          const b1 = this.split1Buf;
+          const c1 = hw;
+          const c2 = hw * 2;
+          for (let i = 0; i < hw; i++) {
+            const p = i << 2;
+            b0[i] = rgba0[p] * inv255;
+            b0[c1 + i] = rgba0[p + 1] * inv255;
+            b0[c2 + i] = rgba0[p + 2] * inv255;
+            b1[i] = rgba1[p] * inv255;
+            b1[c1 + i] = rgba1[p + 1] * inv255;
+            b1[c2 + i] = rgba1[p + 2] * inv255;
+          }
+          feeds[inputNames[0]] = new ort.Tensor('float32', b0, [1, 3, h, w]);
+          feeds[inputNames[1]] = new ort.Tensor('float32', b1, [1, 3, h, w]);
+          if (layout === 'split_img0_img1_t' && inputNames.length >= 3) {
+            feeds[inputNames[2]] = new ort.Tensor('float32', new Float32Array([clampedAlpha]), [1]);
+          }
+        }
 
-      if (layout === 'unified_7ch' && this.unified7Buf) {
-        const buf = this.unified7Buf;
-        const c1 = hw;
-        const c2 = hw * 2;
-        const c3 = hw * 3;
-        const c4 = hw * 4;
-        const c5 = hw * 5;
-        const c6 = hw * 6;
-        for (let i = 0; i < hw; i++) {
-          const p = i << 2;
-          buf[i] = rgba0[p] * inv255;
-          buf[c1 + i] = rgba0[p + 1] * inv255;
-          buf[c2 + i] = rgba0[p + 2] * inv255;
-          buf[c3 + i] = rgba1[p] * inv255;
-          buf[c4 + i] = rgba1[p + 1] * inv255;
-          buf[c5 + i] = rgba1[p + 2] * inv255;
-          buf[c6 + i] = clampedAlpha;
-        }
-        feeds[inputNames[0]] = new ort.Tensor('float32', buf, [1, 7, h, w]);
-      } else if (layout === 'unified_6ch' && this.unified6Buf) {
-        const buf = this.unified6Buf;
-        const c1 = hw;
-        const c2 = hw * 2;
-        const c3 = hw * 3;
-        const c4 = hw * 4;
-        const c5 = hw * 5;
-        for (let i = 0; i < hw; i++) {
-          const p = i << 2;
-          buf[i] = rgba0[p] * inv255;
-          buf[c1 + i] = rgba0[p + 1] * inv255;
-          buf[c2 + i] = rgba0[p + 2] * inv255;
-          buf[c3 + i] = rgba1[p] * inv255;
-          buf[c4 + i] = rgba1[p + 1] * inv255;
-          buf[c5 + i] = rgba1[p + 2] * inv255;
-        }
-        feeds[inputNames[0]] = new ort.Tensor('float32', buf, [1, 6, h, w]);
-      } else if (this.split0Buf && this.split1Buf) {
-        const b0 = this.split0Buf;
-        const b1 = this.split1Buf;
+        results = await this.session.run(feeds);
+        const outTensor = results[outputNames[0]];
+        if (!outTensor) return null;
+
+        const rawOutData =
+          typeof outTensor.getData === 'function'
+            ? await outTensor.getData()
+            : outTensor.data;
+        const outData = rawOutData as Float32Array;
+        const dst = this.outImageData.data;
         const c1 = hw;
         const c2 = hw * 2;
         for (let i = 0; i < hw; i++) {
           const p = i << 2;
-          b0[i] = rgba0[p] * inv255;
-          b0[c1 + i] = rgba0[p + 1] * inv255;
-          b0[c2 + i] = rgba0[p + 2] * inv255;
-          b1[i] = rgba1[p] * inv255;
-          b1[c1 + i] = rgba1[p + 1] * inv255;
-          b1[c2 + i] = rgba1[p + 2] * inv255;
+          dst[p] = Math.max(0, Math.min(255, Math.round(outData[i] * 255)));
+          dst[p + 1] = Math.max(0, Math.min(255, Math.round(outData[c1 + i] * 255)));
+          dst[p + 2] = Math.max(0, Math.min(255, Math.round(outData[c2 + i] * 255)));
+          dst[p + 3] = 255;
         }
-        feeds[inputNames[0]] = new ort.Tensor('float32', b0, [1, 3, h, w]);
-        feeds[inputNames[1]] = new ort.Tensor('float32', b1, [1, 3, h, w]);
-        if (layout === 'split_img0_img1_t' && inputNames.length >= 3) {
-          feeds[inputNames[2]] = new ort.Tensor('float32', new Float32Array([clampedAlpha]), [1]);
+        this.outCtx.putImageData(this.outImageData, 0, 0);
+
+        const inferenceMs = performance.now() - t0;
+        return { canvas: this.outCanvas, inferenceMs };
+      } finally {
+        for (const tensor of Object.values(feeds)) {
+          try {
+            (tensor as { dispose?: () => void }).dispose?.();
+          } catch {
+            // Ignore
+          }
+        }
+        if (results) {
+          for (const tensor of Object.values(results)) {
+            try {
+              (tensor as { dispose?: () => void }).dispose?.();
+            } catch {
+              // Ignore
+            }
+          }
         }
       }
-
-      const results = await this.session.run(feeds);
-      const outTensor = results[outputNames[0]];
-      if (!outTensor) return null;
-
-      const outData = outTensor.data as Float32Array;
-      const dst = this.outImageData.data;
-      const c1 = hw;
-      const c2 = hw * 2;
-      for (let i = 0; i < hw; i++) {
-        const p = i << 2;
-        dst[p] = Math.max(0, Math.min(255, Math.round(outData[i] * 255)));
-        dst[p + 1] = Math.max(0, Math.min(255, Math.round(outData[c1 + i] * 255)));
-        dst[p + 2] = Math.max(0, Math.min(255, Math.round(outData[c2 + i] * 255)));
-        dst[p + 3] = 255;
-      }
-      this.outCtx.putImageData(this.outImageData, 0, 0);
-
-      const inferenceMs = performance.now() - t0;
-      return { canvas: this.outCanvas, inferenceMs };
     } catch {
       return null;
     } finally {

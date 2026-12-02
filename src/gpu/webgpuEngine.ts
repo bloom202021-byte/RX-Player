@@ -76,23 +76,35 @@ export interface WebGPUProbeResult {
   adapterMeta?: WebGPUAdapterMeta;
 }
 
-export async function probeWebGPUCapability(): Promise<WebGPUProbeResult> {
-  if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
-    return { supported: false, reason: 'navigator.gpu недоступен' };
+let cachedWebGpuProbePromise: Promise<WebGPUProbeResult> | null = null;
+
+export function probeWebGPUCapability(forceRefresh = false): Promise<WebGPUProbeResult> {
+  if (!forceRefresh && cachedWebGpuProbePromise) {
+    return cachedWebGpuProbePromise;
   }
-  try {
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) {
-      return { supported: false, reason: 'GPUAdapter не найден' };
+  const runProbe = async (): Promise<WebGPUProbeResult> => {
+    if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
+      return { supported: false, reason: 'navigator.gpu недоступен' };
     }
-    const meta = extractAdapterMeta(adapter);
-    return { supported: true, adapterMeta: meta };
-  } catch (err) {
-    return {
-      supported: false,
-      reason: err instanceof Error ? err.message : 'Ошибка инициализации адаптера WebGPU'
-    };
+    try {
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) {
+        return { supported: false, reason: 'GPUAdapter не найден' };
+      }
+      const meta = extractAdapterMeta(adapter);
+      return { supported: true, adapterMeta: meta };
+    } catch (err) {
+      return {
+        supported: false,
+        reason: err instanceof Error ? err.message : 'Ошибка инициализации адаптера WebGPU'
+      };
+    }
+  };
+  const promise = runProbe();
+  if (!forceRefresh) {
+    cachedWebGpuProbePromise = promise;
   }
+  return promise;
 }
 
 function extractAdapterMeta(adapter: GPUAdapter): WebGPUAdapterMeta {

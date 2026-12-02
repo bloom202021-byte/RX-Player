@@ -435,3 +435,29 @@ export function computeGpuVramEstimateMb(params: {
   return Number(totalMb.toFixed(1));
 }
 
+export function resolveOnnxInferenceDims(
+  procWidth: number,
+  procHeight: number,
+  ecoThermalMode: boolean
+): { inferW: number; inferH: number } {
+  const safeW = Math.max(256, Math.round(procWidth || 960));
+  const safeH = Math.max(144, Math.round(procHeight || 540));
+  const divisor = ecoThermalMode ? 4 : 3;
+  const maxW = ecoThermalMode ? 256 : 384;
+  const maxH = ecoThermalMode ? 144 : 216;
+  const inferW = Math.min(maxW, Math.max(128, Math.floor(safeW / divisor) & ~7));
+  const inferH = Math.min(maxH, Math.max(72, Math.floor(safeH / divisor) & ~7));
+  return { inferW, inferH };
+}
+
+export function computeDemoKeyframeIndex(timeSec: number, fps: number = 24): number {
+  if (!Number.isFinite(timeSec) || timeSec <= 0) return 0;
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
+  return Math.max(0, Math.floor(timeSec * safeFps + 1e-6));
+}
+
+export function isSoftwareWebGLRenderer(rendererStr: string): boolean {
+  return /swiftshader|llvmpipe|software rasterizer|softpipe/i.test(String(rendererStr || ''));
+}
+
+

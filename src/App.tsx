@@ -74,7 +74,9 @@ import {
   saveSubtitlesToVault,
   loadSubtitlesFromVault,
   loadAllVideoBookmarks,
-  saveAllVideoBookmarks
+  saveAllVideoBookmarks,
+  findActiveSubtitleText,
+  findActiveDualSubtitles
 } from './persistence';
 import { WebGPUMemcEngine, probeWebGPUCapability } from './gpu/webgpuEngine';
 import {
@@ -99,10 +101,13 @@ import {
   AdrenoPerformanceGovernor,
   resolveCanonicalTargetFps,
   resolveProcessingDimensions,
+  resolveOnnxInferenceDims,
   computeSmoothedRenderFps,
   resolveGovernorEffectiveTargetFps,
   shouldUseOnnxSynthTexture,
   computeGpuVramEstimateMb,
+  computeDemoKeyframeIndex,
+  isSoftwareWebGLRenderer,
   LivePerformanceStatistics
 } from './ai/webCodecsPipeline';
 import { VideoEnhancementPanel } from './ai/VideoEnhancementPanel';
@@ -357,83 +362,6 @@ const snapToCanonicalCadenceMs = (rawIntervalMs: number): number => {
   return rawIntervalMs;
 };
 
-// Fast O(log N) binary search for active subtitle cues with multi-speaker overlap & ASS {\an8} top-alignment support
-const findActiveSubtitleText = (cues: SubtitleCue[], timeSec: number): string => {
-  const len = cues.length;
-  if (len === 0) return '';
-  let lo = 0;
-  let hi = len - 1;
-  let firstPossibleIdx = len;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    if (cues[mid].start <= timeSec) {
-      firstPossibleIdx = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  if (firstPossibleIdx === len) return '';
-  const startScan = Math.max(0, firstPossibleIdx - 6);
-  let matched = '';
-  for (let i = startScan; i <= firstPossibleIdx; i++) {
-    const c = cues[i];
-    if (timeSec >= c.start && timeSec <= c.end) {
-      matched = matched ? `${matched}\n${c.text}` : c.text;
-    }
-  }
-  return matched;
-};
-
-const findActiveDualSubtitles = (
-  primaryCues: SubtitleCue[],
-  secondaryCues: SubtitleCue[],
-  timeSec: number,
-  primaryEnabled: boolean,
-  secondaryEnabled: boolean
-): { bottomText: string; topText: string } => {
-  let bottomText = '';
-  let topText = '';
-
-  if (primaryEnabled && primaryCues.length > 0) {
-    const len = primaryCues.length;
-    let lo = 0;
-    let hi = len - 1;
-    let firstIdx = len;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      if (primaryCues[mid].start <= timeSec) {
-        firstIdx = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    if (firstIdx < len) {
-      const startScan = Math.max(0, firstIdx - 8);
-      for (let i = startScan; i <= firstIdx; i++) {
-        const c = primaryCues[i];
-        if (timeSec >= c.start && timeSec <= c.end) {
-          if (c.align === 7 || c.align === 8 || c.align === 9) {
-            topText = topText ? `${topText}\n${c.text}` : c.text;
-          } else {
-            bottomText = bottomText ? `${bottomText}\n${c.text}` : c.text;
-          }
-        }
-      }
-    }
-  }
-
-  if (secondaryEnabled && secondaryCues.length > 0) {
-    const secMatch = findActiveSubtitleText(secondaryCues, timeSec);
-    if (secMatch) {
-      topText = topText ? `${topText}\n${secMatch}` : secMatch;
-    }
-  }
-
-  return { bottomText, topText };
-};
-
 export default function App() {
   // Load persisted settings synchronously once on startup so nothing resets on exit
   const initialSettingsRef = useRef(loadPersistedSettings());
@@ -441,7 +369,9 @@ export default function App() {
 
   // Navigation & UI state (persisted)
   const [activeScreen, setActiveScreen] = useState<'main' | 'settings' | 'player' | 'expert'>(
-    initCfg.activeScreen === 'expert' ? 'main' : initCfg.activeScreen || 'main'
+    initCfg.activeScreen === 'expert' || initCfg.activeScreen === 'player'
+      ? 'main'
+      : initCfg.activeScreen || 'main'
   );
   const [previousScreenBeforeExpert, setPreviousScreenBeforeExpert] = useState<
     'main' | 'settings' | 'player'
@@ -910,6 +840,7 @@ export default function App() {
   const fsScrubberInputRef = useRef<HTMLInputElement | null>(null);
   const fsHideTimerRef = useRef<number | null>(null);
   const fsControlsVisibleRef = useRef<boolean>(true);
+  const autoRevealedOnMoveAtRef = useRef<number>(0);
   const fsActivePanelRef = useRef<
     'none' | 'memc' | 'upscale' | 'audio' | 'subtitles' | 'playlist' | 'more'
   >('none');
@@ -3474,6 +3405,7 @@ export default function App() {
     const onContextLost = (e: Event) => {
       e.preventDefault();
       glReady = false;
+      glFrameSync = null;
       setWebglContextLost(true);
       showToast('Сбой WebGL: включен аппаратный Video Fallback');
     };
@@ -3502,6 +3434,9 @@ export default function App() {
     }
 
     let glReady = false;
+    let isSoftwareGl = false;
+    let glFrameSync: WebGLSync | null = null;
+    let glSyncSubmittedAt = 0;
     let hwFp16Supported = false;
     let fp16InternalFormat = 0;
     let fp16PixelType = 0;
@@ -3717,6 +3652,7 @@ export default function App() {
             'WebGL Renderer'
         );
         const combinedGpuStr = `${rawVendor} ${rawRenderer}`;
+        isSoftwareGl = isSoftwareWebGLRenderer(rawRenderer);
         const isAdrenoHw = /adreno|qualcomm|snapdragon|freedreno/i.test(combinedGpuStr);
         const adrenoMatch = rawRenderer.match(/Adreno\s*(?:\(TM\))?\s*(\d{3}[a-zA-Z]?)/i);
         const modelNum = adrenoMatch ? parseInt(adrenoMatch[1], 10) : 0;
@@ -3829,7 +3765,9 @@ export default function App() {
           }
 
           mediump float fastChromaL1(mediump vec3 a, mediump vec3 b) {
-            return dot(abs(a - b), vec3(0.3333));
+            mediump vec3 d = abs(a - b);
+            mediump float dl = abs(getLuma(a) - getLuma(b));
+            return max(0.0, (d.r + d.g + d.b) * 0.3333 - dl * 0.72);
           }
 
           mediump vec3 sadToThermalHeatmap(mediump float sadNorm) {
@@ -3877,8 +3815,14 @@ export default function App() {
             mediump float c1W = getLuma(rgb1W);
             mediump float c1E = getLuma(rgb1E);
 
-            mediump float patchSad = abs(c1C - c0C) * 0.24 +
+            mediump float rawPatchSad = abs(c1C - c0C) * 0.24 +
               (abs(c1N - c0N) + abs(c1S - c0S) + abs(c1W - c0W) + abs(c1E - c0E)) * 0.15;
+            mediump float m0 = (c0C + c0N + c0S + c0W + c0E) * 0.2;
+            mediump float m1 = (c1C + c1N + c1S + c1W + c1E) * 0.2;
+            mediump float zsad = abs((c1C - m1) - (c0C - m0)) * 0.24 +
+              (abs((c1N - m1) - (c0N - m0)) + abs((c1S - m1) - (c0S - m0)) +
+               abs((c1W - m1) - (c0W - m0)) + abs((c1E - m1) - (c0E - m0))) * 0.15;
+            mediump float patchSad = mix(rawPatchSad, zsad, 0.58) + abs(m1 - m0) * 0.12;
 
             // Fast L1 Manhattan chroma consistency (zero sqrt() instructions in inner search loop!)
             mediump float chromaSad = fastChromaL1(rgb1C, rgb0C) * 0.18 +
@@ -3894,7 +3838,7 @@ export default function App() {
             mediump float cenS = abs((c1S - c1C) - (c0S - c0C));
             mediump float cenW = abs((c1W - c1C) - (c0W - c0C));
             mediump float cenE = abs((c1E - c1C) - (c0E - c0C));
-            mediump float censusDiff = (cenN + cenS + cenW + cenE) * 0.065;
+            mediump float censusDiff = (cenN + cenS + cenW + cenE) * 0.075;
 
             return patchSad + chromaSad + gradDiff + censusDiff;
           }
@@ -3934,8 +3878,14 @@ export default function App() {
             mediump float p1W = getLuma(rgb1W);
             mediump float p1E = getLuma(rgb1E);
 
-            mediump float zeroPatchSad = abs(p1C - p0C) * 0.24 +
+            mediump float zeroRawPatchSad = abs(p1C - p0C) * 0.24 +
               (abs(p1N - p0N) + abs(p1S - p0S) + abs(p1W - p0W) + abs(p1E - p0E)) * 0.15;
+            mediump float zm0 = (p0C + p0N + p0S + p0W + p0E) * 0.2;
+            mediump float zm1 = (p1C + p1N + p1S + p1W + p1E) * 0.2;
+            mediump float zeroZsad = abs((p1C - zm1) - (p0C - zm0)) * 0.24 +
+              (abs((p1N - zm1) - (p0N - zm0)) + abs((p1S - zm1) - (p0S - zm0)) +
+               abs((p1W - zm1) - (p0W - zm0)) + abs((p1E - zm1) - (p0E - zm0))) * 0.15;
+            mediump float zeroPatchSad = mix(zeroRawPatchSad, zeroZsad, 0.58) + abs(zm1 - zm0) * 0.12;
             mediump float zeroChromaSad = fastChromaL1(rgb1C, rgb0C) * 0.18 +
               (fastChromaL1(rgb1N, rgb0N) + fastChromaL1(rgb1S, rgb0S) + fastChromaL1(rgb1W, rgb0W) + fastChromaL1(rgb1E, rgb0E)) * 0.055;
             mediump float zeroGradDiff = (abs((p1E - p1W) - (p0E - p0W)) + abs((p1S - p1N) - (p0S - p0N))) * 0.16;
@@ -3944,7 +3894,7 @@ export default function App() {
               abs((p1S - p1C) - (p0S - p0C)) +
               abs((p1W - p1C) - (p0W - p0C)) +
               abs((p1E - p1C) - (p0E - p0C))
-            ) * 0.065;
+            ) * 0.075;
             mediump float zeroSad = zeroPatchSad + zeroChromaSad + zeroGradDiff + zeroCenDiff;
 
             mediump float e0 = abs(p0E - p0W) + abs(p0S - p0N) + abs(p0N + p0S + p0W + p0E - 4.0 * p0C);
@@ -3992,6 +3942,26 @@ export default function App() {
                 }
               }
 
+              // RIFE IFNet Diagonal Parent Candidates (catches thin moving foreground edges & diagonal bars)
+              if (u_rifeMode == 1 && u_pyrLevel >= 1) {
+                for (int dp = 0; dp < 4; dp++) {
+                  vec2 diagOff = (dp == 0) ? vec2(-parentStep.x, -parentStep.y)
+                    : (dp == 1) ? vec2(parentStep.x, -parentStep.y)
+                    : (dp == 2) ? vec2(-parentStep.x, parentStep.y)
+                    : vec2(parentStep.x, parentStep.y);
+                  mediump vec2 candDiag = decodeFlow(texture2D(u_lastFlowTex, clamp(v_uv + diagOff, vec2(0.002), vec2(0.998))).rg);
+                  if (dot(candDiag - bestVel, candDiag - bestVel) > 0.00020) {
+                    mediump float sadDiag = evalSymmetricSad(v_uv, candDiag * maxShift, pStep);
+                    mediump vec2 diffDiag = abs(candDiag - pyramidMeanVel);
+                    mediump float diagBias = (diffDiag.x + diffDiag.y) * 0.0020;
+                    if (sadDiag + diagBias + 0.0008 < bestSad) {
+                      bestSad = sadDiag;
+                      bestVel = candDiag;
+                    }
+                  }
+                }
+              }
+
               if (u_pyrLevel <= 2 || u_pyrLevel == 5) {
                 vec2 advectedTempUv = clamp(v_uv - 0.5 * pyramidMeanVel * maxShift, vec2(0.002), vec2(0.998));
                 tempVel = decodeFlow(texture2D(u_temporalFlowTex, advectedTempUv).rg);
@@ -4003,6 +3973,22 @@ export default function App() {
                   if (sadTemp + tempBias + 0.0008 < bestSad) {
                     bestSad = sadTemp;
                     bestVel = tempVel;
+                  }
+                }
+
+                if (u_rifeMode == 1) {
+                  vec2 advectedFastUv = clamp(v_uv - 0.85 * pyramidMeanVel * maxShift, vec2(0.002), vec2(0.998));
+                  mediump vec2 fastTempVel = decodeFlow(texture2D(u_temporalFlowTex, advectedFastUv).rg);
+                  fastTempVel = clamp(fastTempVel, parMin - vec2(0.18), parMax + vec2(0.18));
+                  if (dot(fastTempVel - bestVel, fastTempVel - bestVel) > 0.00020) {
+                    mediump float sadFastTemp = evalSymmetricSad(v_uv, fastTempVel * maxShift, pStep);
+                    mediump vec2 diffFT = abs(fastTempVel - pyramidMeanVel);
+                    mediump float fastTempBias = (diffFT.x + diffFT.y) * 0.0016;
+                    if (sadFastTemp + fastTempBias + 0.0008 < bestSad) {
+                      bestSad = sadFastTemp;
+                      bestVel = fastTempVel;
+                      tempVel = fastTempVel;
+                    }
                   }
                 }
               }
@@ -4112,40 +4098,53 @@ export default function App() {
               }
             }
 
-            // Execute 10-tap sub-pixel Lucas-Kanade ONLY on final Pyramid Level 0
+            // Execute 10-tap sub-pixel Lucas-Kanade ONLY on final Pyramid Level 0 (2 iterations in RIFE v4.15 mode)
             if (!isStaticBlock && u_pyrLevel == 0 && bestSad > 0.0020) {
-              vec2 lkStep = u_texelStep * 1.05;
-              vec2 uv0 = clamp(v_uv - 0.5 * bestVel * maxShift, vec2(0.003), vec2(0.997));
-              vec2 uv1 = clamp(v_uv + 0.5 * bestVel * maxShift, vec2(0.003), vec2(0.997));
+              for (int itIdx = 0; itIdx < 2; itIdx++) {
+                if (itIdx == 1 && u_rifeMode == 0) break;
+                vec2 lkStep = u_texelStep * ((itIdx == 1) ? 0.68 : 1.05);
+                vec2 uv0 = clamp(v_uv - 0.5 * bestVel * maxShift, vec2(0.003), vec2(0.997));
+                vec2 uv1 = clamp(v_uv + 0.5 * bestVel * maxShift, vec2(0.003), vec2(0.997));
 
-              mediump float m0C = getLuma(texture2D(u_prevTex, uv0).rgb);
-              mediump float m0E = getLuma(texture2D(u_prevTex, uv0 + vec2( lkStep.x, 0.0)).rgb);
-              mediump float m0W = getLuma(texture2D(u_prevTex, uv0 + vec2(-lkStep.x, 0.0)).rgb);
-              mediump float m0S = getLuma(texture2D(u_prevTex, uv0 + vec2(0.0,  lkStep.y)).rgb);
-              mediump float m0N = getLuma(texture2D(u_prevTex, uv0 + vec2(0.0, -lkStep.y)).rgb);
+                mediump float m0C = getLuma(texture2D(u_prevTex, uv0).rgb);
+                mediump float m0E = getLuma(texture2D(u_prevTex, uv0 + vec2( lkStep.x, 0.0)).rgb);
+                mediump float m0W = getLuma(texture2D(u_prevTex, uv0 + vec2(-lkStep.x, 0.0)).rgb);
+                mediump float m0S = getLuma(texture2D(u_prevTex, uv0 + vec2(0.0,  lkStep.y)).rgb);
+                mediump float m0N = getLuma(texture2D(u_prevTex, uv0 + vec2(0.0, -lkStep.y)).rgb);
 
-              mediump float m1C = getLuma(texture2D(u_currTex, uv1).rgb);
-              mediump float m1E = getLuma(texture2D(u_currTex, uv1 + vec2( lkStep.x, 0.0)).rgb);
-              mediump float m1W = getLuma(texture2D(u_currTex, uv1 + vec2(-lkStep.x, 0.0)).rgb);
-              mediump float m1S = getLuma(texture2D(u_currTex, uv1 + vec2(0.0,  lkStep.y)).rgb);
-              mediump float m1N = getLuma(texture2D(u_currTex, uv1 + vec2(0.0, -lkStep.y)).rgb);
+                mediump float m1C = getLuma(texture2D(u_currTex, uv1).rgb);
+                mediump float m1E = getLuma(texture2D(u_currTex, uv1 + vec2( lkStep.x, 0.0)).rgb);
+                mediump float m1W = getLuma(texture2D(u_currTex, uv1 + vec2(-lkStep.x, 0.0)).rgb);
+                mediump float m1S = getLuma(texture2D(u_currTex, uv1 + vec2(0.0,  lkStep.y)).rgb);
+                mediump float m1N = getLuma(texture2D(u_currTex, uv1 + vec2(0.0, -lkStep.y)).rgb);
 
-              mediump float ix = 0.25 * ((m1E - m1W) + (m0E - m0W));
-              mediump float iy = 0.25 * ((m1S - m1N) + (m0S - m0N));
-              mediump float it = m1C - m0C;
-              mediump float gradMagSq = ix * ix + iy * iy;
-              if (gradMagSq > 0.00035) {
-                mediump float reg = (u_adrenoOpt == 1) ? 0.0045 : 0.0035;
-                vec2 deltaPixels = -it * vec2(ix, iy) / (gradMagSq + reg);
-                deltaPixels = clamp(deltaPixels, vec2(-0.75), vec2(0.75));
-                vec2 deltaVel = (deltaPixels * lkStep) / maxShift;
-                mediump vec2 refinedVel = clamp(bestVel + deltaVel, vec2(-0.97), vec2(0.97));
-                mediump float refinedSad = evalSymmetricSad(v_uv, refinedVel * maxShift, pStep);
-                if (refinedSad <= bestSad + 0.0004) {
-                  bestVel = refinedVel;
-                  bestSad = refinedSad;
+                mediump float ix = 0.25 * ((m1E - m1W) + (m0E - m0W));
+                mediump float iy = 0.25 * ((m1S - m1N) + (m0S - m0N));
+                mediump float it = m1C - m0C;
+                mediump float gradMagSq = ix * ix + iy * iy;
+                if (gradMagSq > 0.00035) {
+                  mediump float reg = (u_adrenoOpt == 1) ? 0.0045 : 0.0035;
+                  mediump float maxPxClamp = (itIdx == 1) ? 0.45 : 0.75;
+                  vec2 deltaPixels = -it * vec2(ix, iy) / (gradMagSq + reg);
+                  deltaPixels = clamp(deltaPixels, vec2(-maxPxClamp), vec2(maxPxClamp));
+                  vec2 deltaVel = (deltaPixels * lkStep) / maxShift;
+                  mediump vec2 refinedVel = clamp(bestVel + deltaVel, vec2(-0.97), vec2(0.97));
+                  mediump float refinedSad = evalSymmetricSad(v_uv, refinedVel * maxShift, pStep);
+                  if (refinedSad <= bestSad + 0.0004) {
+                    bestVel = refinedVel;
+                    bestSad = refinedSad;
+                  }
                 }
               }
+            }
+
+            // Disocclusion Forward/Backward Split-Cost Protection (RIFE v4.15)
+            mediump float confSad = bestSad;
+            if (u_rifeMode == 1 && u_pyrLevel <= 1 && bestSad > 0.018) {
+              vec2 shiftUV = bestVel * maxShift;
+              mediump float sadFwdOnly = evalSymmetricSad(v_uv + 0.5 * shiftUV, shiftUV, pStep);
+              mediump float sadBwdOnly = evalSymmetricSad(v_uv - 0.5 * shiftUV, shiftUV, pStep);
+              confSad = min(bestSad, min(sadFwdOnly, sadBwdOnly) * 1.15 + 0.004);
             }
 
             // Structure-Aware Dense Flow Fill-In:
@@ -4153,14 +4152,14 @@ export default function App() {
             // they smoothly inherit the coherent parent/neighbor velocity (refCoherent).
             mediump float structureGate = smoothstep(0.0005, 0.0055, max(e0, e1));
             mediump float changeGate = smoothstep(0.0004, 0.0042, zeroSad);
-            mediump float improvementRatio = bestSad / max(zeroSad, 0.0004);
+            mediump float improvementRatio = confSad / max(zeroSad, 0.0004);
             mediump float improvementGate = smoothstep(0.98, 0.70, improvementRatio);
             mediump float localMeasTrust = (u_pyrLevel == 0)
               ? (structureGate * changeGate * mix(0.45, 1.0, improvementGate))
               : (structureGate * mix(0.50, 1.0, improvementGate));
 
-            mediump float matchConf = smoothstep(0.28, 0.012, bestSad) * mix(0.50, 1.0, improvementGate);
-            mediump float cutGuard = (u_sceneCutProtect == 1) ? smoothstep(0.45, 0.20, bestSad) : 1.0;
+            mediump float matchConf = smoothstep(0.28, 0.012, confSad) * mix(0.50, 1.0, improvementGate);
+            mediump float cutGuard = (u_sceneCutProtect == 1) ? smoothstep(0.45, 0.20, confSad) : 1.0;
             mediump float finalConf = clamp(matchConf * cutGuard, 0.0, 1.0);
 
             mediump float sadErrorNorm = clamp(bestSad * 4.5, 0.0, 1.0);
@@ -4241,7 +4240,7 @@ export default function App() {
           }
 
           // Sub-pixel-aware crisp sampler: eliminates 24Hz bilinear softness on fractional warps
-          mediump vec3 sampleCrispTex(sampler2D tex, vec2 uv, vec2 srcTexel) {
+          mediump vec3 sampleCrispTex(sampler2D tex, vec2 uv, vec2 srcTexel, mediump float sharpGain) {
             mediump vec3 c = texture2D(tex, uv).rgb;
             vec2 texPos = uv / max(srcTexel, vec2(0.00001));
             vec2 f = fract(texPos);
@@ -4255,7 +4254,7 @@ export default function App() {
             mediump vec3 avgN = 0.25 * (n1 + n2 + n3 + n4);
             mediump vec3 nMin = min(c, min(min(n1, n2), min(n3, n4)));
             mediump vec3 nMax = max(c, max(max(n1, n2), max(n3, n4)));
-            return clamp(c + (c - avgN) * (0.28 * subFrac), nMin, nMax);
+            return clamp(c + (c - avgN) * (sharpGain * subFrac), nMin, nMax);
           }
 
           mediump float gsrFastLanczos2(mediump float dSq) {
@@ -4563,10 +4562,12 @@ export default function App() {
               mediump vec2 vSW = clamp(decodeFlow(flowSW.rg), vMinCard, vMaxCard);
               mediump vec2 vSE = clamp(decodeFlow(flowSE.rg), vMinCard, vMaxCard);
               mediump vec2 diagAvg = 0.25 * (vNW + vNE + vSW + vSE);
-              cleanVel = mix(cleanVel, diagAvg, isRifeEngine ? 0.28 : 0.18);
+              mediump float diagWeight = (isRifeEngine ? 0.24 : 0.18) * smoothstep(0.16, 0.02, length(diagAvg - cleanVel));
+              cleanVel = mix(cleanVel, diagAvg, diagWeight);
 
               // Continuous Phase-Aligned Flow Lookup (NO per-pixel RGB branch switching — 100% C1 spatial continuity!)
-              vec2 uvMidLocal = clamp(mappedUV + (0.5 - u_alpha) * (cleanVel * shiftScaleUV) * 0.65, vec2(0.001), vec2(0.999));
+              mediump float midPhaseGain = isRifeEngine ? 0.95 : 0.65;
+              vec2 uvMidLocal = clamp(mappedUV + (0.5 - u_alpha) * (cleanVel * shiftScaleUV) * midPhaseGain, vec2(0.001), vec2(0.999));
               mediump vec2 vMidRaw = decodeFlow(texture2D(u_flowTex, uvMidLocal).rg);
               mediump vec2 vMidClamped = clamp(vMidRaw, vMinCard, vMaxCard);
               mediump float midAgree = smoothstep(0.22, 0.02, length(vMidClamped - cleanVel));
@@ -4585,45 +4586,73 @@ export default function App() {
                 cleanVel = mix(cleanVel, trajMean, cascadeGain * trajSym);
               }
 
-              mediump float flowDiv = (vE.x - vW.x) + (vS.y - vN.y);
-              mediump float velShear = length(vE - vW) + length(vS - vN);
-              mediump float velMag = length(cleanVel);
-
+              mediump float crispGain = isRifeEngine ? 0.36 : 0.28;
               vec2 chosenShiftUV = cleanVel * shiftScaleUV;
               vec2 uvPrev = clamp(mappedUV - u_alpha * chosenShiftUV, vec2(0.001), vec2(0.999));
               vec2 uvCurr = clamp(mappedUV + (1.0 - u_alpha) * chosenShiftUV, vec2(0.001), vec2(0.999));
 
-              mediump vec3 warpedPrev = sampleCrispTex(u_prevTex, uvPrev, u_sourceTexel);
-              mediump vec3 warpedCurr = sampleCrispTex(u_currTex, uvCurr, u_sourceTexel);
+              mediump vec3 warpedPrev = sampleCrispTex(u_prevTex, uvPrev, u_sourceTexel, crispGain);
+              mediump vec3 warpedCurr = sampleCrispTex(u_currTex, uvCurr, u_sourceTexel, crispGain);
 
               vec2 patchOff = u_sourceTexel * 1.25;
               mediump vec3 wpD = texture2D(u_prevTex, clamp(uvPrev + patchOff, vec2(0.001), vec2(0.999))).rgb;
               mediump vec3 wcD = texture2D(u_currTex, clamp(uvCurr + patchOff, vec2(0.001), vec2(0.999))).rgb;
               mediump float warpErr = length(warpedPrev - warpedCurr) * 0.62 + length(wpD - wcD) * 0.38;
 
-              // Endpoint-Safe Parabolic Phase Envelope: guarantees 100% exact convergence to prevTex at α->0 and currTex at α->1
-              mediump float phaseEnv = 4.0 * u_alpha * (1.0 - u_alpha);
-
-              // Smooth Bidirectional Occlusion Resolver (warpedPrev vs warpedCurr — NEVER rips back to unwarped V=0!)
               vec2 uvPrevHalf = mix(mappedUV, uvPrev, 0.5);
               vec2 uvCurrHalf = mix(mappedUV, uvCurr, 0.5);
               mediump vec4 flowAtPrev = texture2D(u_flowTex, uvPrevHalf);
               mediump vec4 flowAtCurr = texture2D(u_flowTex, uvCurrHalf);
               mediump vec2 vAtPrev = decodeFlow(flowAtPrev.rg);
               mediump vec2 vAtCurr = decodeFlow(flowAtCurr.rg);
+
+              // RIFE 4.15 Dual-Hypothesis Endpoint Flow Selection on steep motion boundaries
+              if (isRifeEngine && warpErr > 0.055) {
+                mediump float qualPrev = flowAtPrev.b - flowAtPrev.a;
+                mediump float qualCurr = flowAtCurr.b - flowAtCurr.a;
+                mediump vec2 altVel = (qualCurr > qualPrev) ? vAtCurr : vAtPrev;
+                vec2 altShift = altVel * shiftScaleUV;
+                vec2 altUvP = clamp(mappedUV - u_alpha * altShift, vec2(0.001), vec2(0.999));
+                vec2 altUvC = clamp(mappedUV + (1.0 - u_alpha) * altShift, vec2(0.001), vec2(0.999));
+                mediump vec3 altPrevCol = sampleCrispTex(u_prevTex, altUvP, u_sourceTexel, crispGain);
+                mediump vec3 altCurrCol = sampleCrispTex(u_currTex, altUvC, u_sourceTexel, crispGain);
+                mediump float altErr = length(altPrevCol - altCurrCol);
+                if (altErr < warpErr * 0.78) {
+                  mediump float altMix = smoothstep(warpErr * 0.80, warpErr * 0.45, altErr) * 0.85;
+                  warpedPrev = mix(warpedPrev, altPrevCol, altMix);
+                  warpedCurr = mix(warpedCurr, altCurrCol, altMix);
+                  uvPrev = mix(uvPrev, altUvP, altMix);
+                  uvCurr = mix(uvCurr, altUvC, altMix);
+                  cleanVel = mix(cleanVel, altVel, altMix);
+                  warpErr = mix(warpErr, altErr, altMix);
+                }
+              }
+
+              mediump float flowDiv = (vE.x - vW.x) + (vS.y - vN.y);
+              mediump float velShear = length(vE - vW) + length(vS - vN);
+              mediump float velMag = length(cleanVel);
+
+              // Endpoint-Safe Parabolic Phase Envelope: guarantees 100% exact convergence to prevTex at α->0 and currTex at α->1
+              mediump float phaseEnv = 4.0 * u_alpha * (1.0 - u_alpha);
+
+              // Smooth Bidirectional Occlusion Resolver (warpedPrev vs warpedCurr — 100% C1 continuous de-ghosting!)
               mediump float errPrev = length(vAtPrev - cleanVel) + flowAtPrev.a * 0.50 + (1.0 - flowAtPrev.b) * 0.25;
               mediump float errCurr = length(vAtCurr - cleanVel) + flowAtCurr.a * 0.50 + (1.0 - flowAtCurr.b) * 0.25;
               mediump float occGain = isRifeEngine ? 1.55 : 1.25;
-              mediump float occBoundary = smoothstep(0.025, 0.14, warpErr) * smoothstep(0.020, 0.16, velShear + abs(errPrev - errCurr));
+              mediump float occBoundary = smoothstep(0.035, 0.16, warpErr) * smoothstep(0.025, 0.18, velShear + abs(errPrev - errCurr));
               mediump float dirSelect = clamp((errPrev - errCurr) * occGain + flowDiv * 0.35, -0.78, 0.78) * occBoundary;
 
               mediump float baseWeight = clamp(u_alpha + dirSelect * (0.48 + 0.36 * u_haloGuard) * phaseEnv, 0.0, 1.0);
+              mediump float rawTie = (errPrev - errCurr) * 2.2 + flowDiv * 0.50 + (flowAtCurr.b - flowAtPrev.b) * 0.75 + (getLuma(warpedCurr) - getLuma(warpedPrev)) * 0.10;
+              mediump float smoothTie = rawTie / (abs(rawTie) + 0.22);
+              mediump float shiftedBase = clamp(baseWeight + (isRifeEngine ? smoothTie * 0.24 * occBoundary * phaseEnv : 0.0), 0.0, 1.0);
+              mediump float edgeDecision = clamp(abs(dirSelect) * 1.25 + (isRifeEngine ? 0.28 * occBoundary * abs(smoothTie) : 0.0), 0.0, 1.0);
               mediump float cascadeDeghostFloor = (u_subframeCascade >= 3) ? 0.62 : 0.45;
-              // Tear-Free De-Ghosting: when warpedPrev and warpedCurr differ at an occlusion edge, smoothly favor the dominant
-              // warped endpoint (warpedPrev or warpedCurr) instead of mixing 50/50 OR ripping back to unwarped V=0!
+              // Tear-Free De-Ghosting: when warpedPrev and warpedCurr differ at an occlusion edge, decisively favor the clean
+              // warped endpoint instead of mixing 50/50 OR ripping back to unwarped V=0!
               mediump float deghostBias = smoothstep(0.06, 0.24, warpErr) * clamp(cascadeDeghostFloor + (1.0 - cascadeDeghostFloor) * max(u_haloGuard, u_coherenceGuard), 0.35, 1.0);
-              mediump float singleEndpointWeight = smoothstep(0.22, 0.78, baseWeight);
-              mediump float forwardWeight = mix(baseWeight, singleEndpointWeight, deghostBias * 0.75);
+              mediump float singleEndpointWeight = smoothstep(0.22, 0.78, shiftedBase);
+              mediump float forwardWeight = mix(baseWeight, singleEndpointWeight, max(deghostBias * 0.75, (isRifeEngine && warpErr > 0.055) ? edgeDecision * 0.55 : 0.0));
               mediump vec3 primaryWarped = mix(warpedPrev, warpedCurr, forwardWeight);
 
               // Strict Stationary & Global Scene-Cut Guard ONLY (never triggers on moving objects!)
@@ -4644,15 +4673,16 @@ export default function App() {
 
               if (u_useOnnxTex == 1) {
                 mediump vec3 onnxCol = texture2D(u_subframeMidTex, mappedUV).rgb;
+                vec2 lpStep = u_sourceTexel * 2.75;
                 mediump vec3 lpBase =
-                  (texture2D(u_prevTex, clamp(uvPrev + vec2(u_sourceTexel.x * 1.5, 0.0), vec2(0.001), vec2(0.999))).rgb +
-                   texture2D(u_prevTex, clamp(uvPrev - vec2(u_sourceTexel.x * 1.5, 0.0), vec2(0.001), vec2(0.999))).rgb +
-                   texture2D(u_currTex, clamp(uvCurr + vec2(0.0, u_sourceTexel.y * 1.5), vec2(0.001), vec2(0.999))).rgb +
-                   texture2D(u_currTex, clamp(uvCurr - vec2(0.0, u_sourceTexel.y * 1.5), vec2(0.001), vec2(0.999))).rgb) * 0.25;
+                  (texture2D(u_prevTex, clamp(uvPrev + vec2(lpStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb +
+                   texture2D(u_prevTex, clamp(uvPrev - vec2(lpStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb +
+                   texture2D(u_currTex, clamp(uvCurr + vec2(0.0, lpStep.y), vec2(0.001), vec2(0.999))).rgb +
+                   texture2D(u_currTex, clamp(uvCurr - vec2(0.0, lpStep.y), vec2(0.001), vec2(0.999))).rgb) * 0.25;
                 mediump vec3 highFreq = (outColor - lpBase) * 0.85;
                 mediump vec3 onnxGuided = clamp(onnxCol + highFreq, 0.0, 1.0);
                 mediump float onnxDiff = length(onnxGuided - outColor);
-                mediump float onnxBlend = clamp(0.32 * (1.0 - deghostBias * 0.80) * (1.0 - smoothstep(0.08, 0.28, onnxDiff)), 0.05, 0.34);
+                mediump float onnxBlend = clamp(0.36 * (1.0 - deghostBias * 0.80) * (1.0 - smoothstep(0.08, 0.28, onnxDiff)), 0.05, 0.38);
                 outColor = mix(outColor, onnxGuided, onnxBlend);
               }
 
@@ -5753,6 +5783,15 @@ export default function App() {
           : Boolean(glReady && gl && synthProg);
       if (!backendReady) return;
 
+      if (activeGpuBackend === 'webgl2' && gl2 && glFrameSync) {
+        const syncState = gl2.clientWaitSync(glFrameSync, 0, 0);
+        if (syncState === gl2.TIMEOUT_EXPIRED && !isUrgentFrame && now - glSyncSubmittedAt < 250) {
+          return;
+        }
+        gl2.deleteSync(glFrameSync);
+        glFrameSync = null;
+      }
+
       const wasForcedRedraw = forceRedrawRef.current;
       forceRedrawRef.current = false;
 
@@ -5841,8 +5880,11 @@ export default function App() {
           govDegradationLevelRef.current,
           cfg.isAdrenoActive
         );
-        const inferW = Math.min(320, Math.max(128, Math.floor(procDims.procWidth / 3) & ~7));
-        const inferH = Math.min(184, Math.max(72, Math.floor(procDims.procHeight / 3) & ~7));
+        const { inferW, inferH } = resolveOnnxInferenceDims(
+          procDims.procWidth,
+          procDims.procHeight,
+          cfg.ecoThermalMode
+        );
         if (!onnxFrameARef.current) onnxFrameARef.current = document.createElement('canvas');
         if (!onnxFrameBRef.current) onnxFrameBRef.current = document.createElement('canvas');
         const cA = onnxFrameARef.current;
@@ -5940,12 +5982,12 @@ export default function App() {
           cfg.ecoThermalMode
         );
 
-        const elapsedSinceUpload = now - lastKeyframeUploadPerfNowRef.current;
+        const targetDemoIdx = computeDemoKeyframeIndex(currentTimeRef.current, 24);
         const shouldStepDemoKeyframe =
           forceDemoStepRef.current ||
           lastDecodedVideoTimeRef.current < 0 ||
           isScrubbingRef.current ||
-          (cfg.isPlaying && elapsedSinceUpload >= demoIntervalMs);
+          (cfg.isPlaying && targetDemoIdx !== demoFrameCounter);
 
         const expectedDemoTicks = Math.max(1.0, demoIntervalMs / Math.max(4.0, effectivePllDtMs));
         const nominalDemoStep = 1.0 / expectedDemoTicks;
@@ -5959,7 +6001,7 @@ export default function App() {
 
           if (isInitialSeed) {
             // Seed both T-1 and T keyframes so even when paused the user can immediately scrub sub-frame phase α!
-            const baseIdx = Math.max(0, Math.floor(currentTimeRef.current * 24));
+            const baseIdx = targetDemoIdx;
             draw24FpsCinemaTestKeyframe(stagingCtx, vw, vh, baseIdx);
             pushKeyframeFn(
               stagingCanvas,
@@ -5992,14 +6034,15 @@ export default function App() {
               isRifeActive
             );
           } else {
-            demoFrameCounter += 1;
+            const wrappedLoopReset = targetDemoIdx < demoFrameCounter - 10;
+            demoFrameCounter = targetDemoIdx;
             draw24FpsCinemaTestKeyframe(stagingCtx, vw, vh, demoFrameCounter);
             pushKeyframeFn(
               stagingCanvas,
               vw,
               vh,
               cfg.sceneCutProtection,
-              false,
+              wrappedLoopReset,
               adrenoOptVal === 1,
               isFlowNeeded,
               targetFlowCols,
@@ -6285,21 +6328,29 @@ export default function App() {
               effectiveMode !== 'off' &&
               (cfg.rifeEngineMode === 'onnx_runtime_rife' || cfg.gpuBackendMode === 'wasm')
             ) {
+              const procDims = resolveProcessingDimensions(
+                vw,
+                vh,
+                cfg.processingResMode,
+                cfg.performanceProfile,
+                cfg.autoPerfScaling,
+                govDegradationLevelRef.current,
+                cfg.isAdrenoActive
+              );
+              const { inferW, inferH } = resolveOnnxInferenceDims(
+                procDims.procWidth,
+                procDims.procHeight,
+                cfg.ecoThermalMode
+              );
+              if (!onnxFrameARef.current) onnxFrameARef.current = document.createElement('canvas');
+              if (!onnxFrameBRef.current) onnxFrameBRef.current = document.createElement('canvas');
+              const cA = onnxFrameARef.current;
+              const cB = onnxFrameBRef.current;
+              if (cA.width !== inferW || cA.height !== inferH) {
+                cA.width = inferW;
+                cA.height = inferH;
+              }
               if (resetHist) {
-                // Capture first frame into onnxFrameBRef so next decoded frame has T-1 cleanly
-                if (!onnxFrameBRef.current) onnxFrameBRef.current = document.createElement('canvas');
-                const cB = onnxFrameBRef.current;
-                const procDims = resolveProcessingDimensions(
-                  vw,
-                  vh,
-                  cfg.processingResMode,
-                  cfg.performanceProfile,
-                  cfg.autoPerfScaling,
-                  govDegradationLevelRef.current,
-                  cfg.isAdrenoActive
-                );
-                const inferW = Math.min(256, Math.max(64, Math.floor(procDims.procWidth / 6) & ~7));
-                const inferH = Math.min(144, Math.max(48, Math.floor(procDims.procHeight / 6) & ~7));
                 if (cB.width !== inferW || cB.height !== inferH) {
                   cB.width = inferW;
                   cB.height = inferH;
@@ -6307,15 +6358,23 @@ export default function App() {
                 cB.getContext('2d')?.drawImage(vid, 0, 0, inferW, inferH);
                 onnxHasFramePair = false;
               } else {
-                dispatchOnnxInferenceForPair(vidPairBaseKey, vidInferAlpha, vw, vh, (ctxA, ctxB, inferW, inferH) => {
-                  if (onnxFrameBRef.current && onnxFrameBRef.current.width > 0) {
-                    ctxA.drawImage(onnxFrameBRef.current, 0, 0, inferW, inferH);
+                const ctxA = cA.getContext('2d');
+                if (ctxA) {
+                  if (cB.width > 0 && cB.height > 0) {
+                    ctxA.drawImage(cB, 0, 0, inferW, inferH);
                   } else {
                     ctxA.drawImage(vid, 0, 0, inferW, inferH);
                   }
-                  ctxB.drawImage(vid, 0, 0, inferW, inferH);
-                });
+                }
+                if (cB.width !== inferW || cB.height !== inferH) {
+                  cB.width = inferW;
+                  cB.height = inferH;
+                }
+                cB.getContext('2d')?.drawImage(vid, 0, 0, inferW, inferH);
                 onnxHasFramePair = true;
+                dispatchOnnxInferenceForPair(vidPairBaseKey, vidInferAlpha, vw, vh, (_ctxA, _ctxB) => {
+                  // onnxFrameARef and onnxFrameBRef are already shifted unconditionally to (T-1, T)
+                });
               }
             }
 
@@ -6418,15 +6477,16 @@ export default function App() {
       lastRenderedAlpha = alpha;
 
       // Thermally-Smart Output Framebuffer Resolution:
-      // In Eco Thermal Mode, cap DPR at 1.5 and output framebuffer at 1920x1080 (Full HD) to prevent 4K super-sampling heat
-      const maxDpr = cfg.ecoThermalMode ? 1.5 : 2.25;
+      // In Eco Thermal Mode or Software GL, cap DPR and output framebuffer size to prevent compositor hangs
+      const capSoftGl = activeGpuBackend === 'webgl2' && isSoftwareGl;
+      const maxDpr = capSoftGl ? 1.0 : cfg.ecoThermalMode ? 1.5 : 2.25;
       const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
       const viewportPhysW = Math.round((outCanvas?.clientWidth || activeVw) * dpr);
       const viewportPhysH = Math.round((outCanvas?.clientHeight || activeVh) * dpr);
       const baseW = Math.max(activeVw, viewportPhysW);
       const baseH = Math.max(activeVh, viewportPhysH);
       const scaleMult = cfg.upscaleEnabled
-        ? cfg.ecoThermalMode
+        ? cfg.ecoThermalMode || capSoftGl
           ? Math.min(1.25, Math.max(1.0, cfg.effectiveUpscaleFactor * 0.65))
           : Math.max(1.0, cfg.effectiveUpscaleFactor * 0.75)
         : 1.0;
@@ -6434,8 +6494,16 @@ export default function App() {
       const rawOutH = Math.round(baseH * scaleMult);
       const activeMaxGpuW = activeGpuBackend === 'webgpu' && wgpuEngine ? wgpuEngine.maxGpuWidth : maxGpuWidth;
       const activeMaxGpuH = activeGpuBackend === 'webgpu' && wgpuEngine ? wgpuEngine.maxGpuHeight : maxGpuHeight;
-      const effectiveMaxW = cfg.ecoThermalMode ? Math.min(1920, activeMaxGpuW) : activeMaxGpuW;
-      const effectiveMaxH = cfg.ecoThermalMode ? Math.min(1080, activeMaxGpuH) : activeMaxGpuH;
+      const effectiveMaxW = capSoftGl
+        ? Math.min(1280, activeMaxGpuW)
+        : cfg.ecoThermalMode
+        ? Math.min(1920, activeMaxGpuW)
+        : activeMaxGpuW;
+      const effectiveMaxH = capSoftGl
+        ? Math.min(720, activeMaxGpuH)
+        : cfg.ecoThermalMode
+        ? Math.min(1080, activeMaxGpuH)
+        : activeMaxGpuH;
       const fitScale = Math.min(1.0, effectiveMaxW / Math.max(1, rawOutW), effectiveMaxH / Math.max(1, rawOutH));
       const targetOutW = Math.max(640, Math.round(rawOutW * fitScale));
       const targetOutH = Math.max(360, Math.round(rawOutH * fitScale));
@@ -6825,6 +6893,14 @@ export default function App() {
         // Pass 2B: Update sub-frame phase alpha and draw 6-vertex Fullscreen Quad directly to screen
         gl.uniform1f(uAlphaLoc, alpha);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
+        if (gl2) {
+          if (glFrameSync) {
+            gl2.deleteSync(glFrameSync);
+          }
+          glFrameSync = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
+          glSyncSubmittedAt = now;
+          gl2.flush();
+        }
 
         // Synchronous PNG Snapshot capture immediately after gl.drawArrays while drawing buffer is still valid
         if (pendingSnapshotRef.current && outCanvas) {
@@ -7242,6 +7318,10 @@ export default function App() {
         outCanvas.removeEventListener('webglcontextlost', onContextLost);
         outCanvas.removeEventListener('webglcontextrestored', onContextRestored);
       }
+      if (gl2 && glFrameSync) {
+        gl2.deleteSync(glFrameSync);
+        glFrameSync = null;
+      }
       if (gl) {
         if (glPrevTex) gl.deleteTexture(glPrevTex);
         if (glCurrTex) gl.deleteTexture(glCurrTex);
@@ -7434,14 +7514,20 @@ export default function App() {
       if (fsScrubberInputRef.current) {
         fsScrubberInputRef.current.value = String(targetTime);
       }
+      const dualSwipeSubs = findActiveDualSubtitles(
+        subtitleCues,
+        secondarySubtitleCues,
+        targetTime - subDelaySec,
+        subtitlesEnabled,
+        secondarySubtitlesEnabled
+      );
       if (subtitleBoxRef.current && subtitleTextSpanRef.current) {
-        if (!subtitlesEnabled || !subtitleCues.length) {
-          subtitleBoxRef.current.style.display = 'none';
-        } else {
-          const cueText = findActiveSubtitleText(subtitleCues, targetTime - subDelaySec);
-          subtitleTextSpanRef.current.textContent = cueText;
-          subtitleBoxRef.current.style.display = cueText ? 'flex' : 'none';
-        }
+        subtitleTextSpanRef.current.textContent = dualSwipeSubs.bottomText;
+        subtitleBoxRef.current.style.display = dualSwipeSubs.bottomText ? 'flex' : 'none';
+      }
+      if (topSubtitleBoxRef.current && topSubtitleTextSpanRef.current) {
+        topSubtitleTextSpanRef.current.textContent = dualSwipeSubs.topText;
+        topSubtitleBoxRef.current.style.display = dualSwipeSubs.topText ? 'flex' : 'none';
       }
 
       if (isDemoTestActive) {
@@ -7566,7 +7652,8 @@ export default function App() {
           revealFsControls();
           return;
         }
-        if (!fsControlsVisibleRef.current) {
+        if (!fsControlsVisibleRef.current || Date.now() - autoRevealedOnMoveAtRef.current < 600) {
+          autoRevealedOnMoveAtRef.current = 0;
           revealFsControls();
         } else {
           if (fsHideTimerRef.current) window.clearTimeout(fsHideTimerRef.current);
@@ -8755,6 +8842,9 @@ export default function App() {
               }
             }
             forceRedrawRef.current = true;
+            if (!next) {
+              revealFsControls();
+            }
             return next;
           });
         }
@@ -9071,68 +9161,71 @@ export default function App() {
       <div className={activeScreen === 'main' ? 'block flex-1 pb-28' : 'hidden'}>
         {/* Clean Modern Header */}
         <header
-          className="sticky top-0 z-20 px-4 sm:px-5 pt-4 pb-3 flex items-center justify-between backdrop-blur-xl"
+          className="sticky top-0 z-20 px-3 sm:px-5 pt-4 pb-3 flex items-center justify-between gap-2 backdrop-blur-xl"
           style={{ background: 'var(--nav-bg)', borderBottom: '1px solid var(--border-soft)' }}
         >
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 overflow-hidden">
             <div
-              className="w-9 h-9 rounded-xl flex items-center justify-center font-black text-base"
+              className="w-9 h-9 rounded-xl flex items-center justify-center font-black text-base shrink-0"
               style={{ background: 'var(--accent-bg)', color: 'var(--accent-text)' }}
             >
               R
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="rex-serif text-lg sm:text-xl font-extrabold tracking-tight">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                <h1 className="rex-serif text-base sm:text-xl font-extrabold tracking-tight whitespace-nowrap truncate">
                   REX Player
                 </h1>
                 {(interpEnabled || upscaleEnabled) && (
                   <span
-                    className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full"
+                    className="hidden min-[420px]:inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap shrink-0"
                     style={{ background: 'var(--surface-pill)', border: '1px solid var(--border-soft)', color: 'var(--text-main)' }}
                   >
-                    <Sparkles className="w-2.5 h-2.5" />
+                    <Sparkles className="w-2.5 h-2.5 shrink-0" />
                     AI Ready
                   </span>
                 )}
               </div>
-              <p className="text-[11px] hidden sm:block" style={{ color: 'var(--text-sub)' }}>
+              <p className="text-[11px] hidden sm:block truncate" style={{ color: 'var(--text-sub)' }}>
                 Интеллектуальный видеоплеер с AI-интерполяцией кадров
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {!isInstalledPwa && (
               <button
                 type="button"
                 onClick={handleInstallWebApk}
-                className="px-3 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
+                className="w-9 h-9 sm:w-auto sm:h-10 sm:px-3 rounded-full text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 shrink-0"
                 style={{ background: 'var(--surface-pill)', color: 'var(--text-main)' }}
                 title="Установить APK / WebAPK на Android"
+                aria-label="Установить APK / WebAPK на Android"
               >
-                <Smartphone className="w-3.5 h-3.5" />
-                <span className="hidden xs:inline">APK</span>
+                <Smartphone className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                <span className="hidden sm:inline">APK</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => setSearchOpen((prev) => !prev)}
-              className="w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0"
               style={{
                 background: searchOpen ? 'var(--accent-bg)' : 'var(--surface-pill)',
                 color: searchOpen ? 'var(--accent-text)' : 'var(--text-main)'
               }}
               title="Поиск видео"
+              aria-label="Поиск видео"
             >
               <Search className="w-4 h-4" />
             </button>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="h-10 px-3.5 rounded-full flex items-center gap-1.5 text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer"
+              className="w-9 h-9 sm:w-auto sm:h-10 sm:px-3.5 rounded-full flex items-center justify-center gap-1.5 text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer shrink-0"
               style={{ background: 'var(--accent-bg)', color: 'var(--accent-text)' }}
               title="Добавить видео"
+              aria-label="Добавить видео"
             >
               <Plus className="w-4 h-4" />
               <span className="hidden sm:inline">Добавить видео</span>
@@ -9140,9 +9233,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveScreen('settings')}
-              className="w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0"
               style={{ background: 'var(--surface-pill)', color: 'var(--text-main)' }}
               title="Настройки"
+              aria-label="Настройки"
             >
               <SettingsIcon className="w-4 h-4" />
             </button>
@@ -10461,6 +10555,9 @@ export default function App() {
             onPointerDown={handleStagePointerDown}
             onPointerMove={(e) => {
               if (e.pointerType === 'mouse' && !isTouchLocked) {
+                if (!fsControlsVisibleRef.current) {
+                  autoRevealedOnMoveAtRef.current = Date.now();
+                }
                 revealFsControls();
               }
               handleStagePointerMove(e);
@@ -10708,14 +10805,29 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setFsActivePanel('none');
+                      if (holdTimerRef.current) {
+                        window.clearTimeout(holdTimerRef.current);
+                        holdTimerRef.current = null;
+                      }
+                      if (isHoldSpeed2x) {
+                        setIsHoldSpeed2x(false);
+                        if (videoRef.current) videoRef.current.playbackRate = playbackRate;
+                      }
+                      swipeGestureRef.current.active = false;
+                      swipeGestureRef.current.lockedAxis = null;
                       if (isFullscreen) {
                         toggleFullscreen();
                       } else {
+                        if (videoRef.current && !videoRef.current.paused) {
+                          videoRef.current.pause();
+                        }
+                        setIsPlaying(false);
                         setActiveScreen('main');
                       }
                     }}
                     className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md text-white flex items-center justify-center transition cursor-pointer shrink-0 border border-white/10"
                     title="Назад в библиотеку"
+                    aria-label="Назад в библиотеку"
                   >
                     <ArrowLeft className="w-5 h-5" />
                   </button>
@@ -10812,12 +10924,23 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      if (holdTimerRef.current) {
+                        window.clearTimeout(holdTimerRef.current);
+                        holdTimerRef.current = null;
+                      }
+                      if (isHoldSpeed2x) {
+                        setIsHoldSpeed2x(false);
+                        if (videoRef.current) videoRef.current.playbackRate = playbackRate;
+                      }
+                      swipeGestureRef.current.active = false;
+                      swipeGestureRef.current.lockedAxis = null;
                       setIsTouchLocked(true);
                       setFsControlsVisible(false);
                       showToast('Экран заблокирован от случайных касаний');
                     }}
                     className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 backdrop-blur-md flex items-center justify-center cursor-pointer transition"
                     title="Заблокировать экран (Touch Lock)"
+                    aria-label="Заблокировать экран"
                   >
                     <Lock className="w-4 h-4" />
                   </button>
@@ -12147,6 +12270,14 @@ export default function App() {
           rifeEngineMode={rifeEngineMode}
           onChangeRifeEngineMode={(mode) => {
             setRifeEngineMode(mode);
+            if (
+              mode === 'onnx_runtime_rife' &&
+              rifeOnnxEngineRef.current &&
+              !rifeOnnxEngineRef.current.isReady &&
+              !isRunningDiagnostics
+            ) {
+              void handleRunDiagnostics();
+            }
             forceRedrawRef.current = true;
           }}
           subframeCascadeEnabled={subframeCascadeEnabled}
@@ -12220,67 +12351,65 @@ export default function App() {
       </div>
 
       {/* ============================== BOTTOM NAVIGATION ============================== */}
-      <nav
-        className={`rex-bottom-nav ${
-          activeScreen === 'player' || activeScreen === 'expert' ? 'hidden' : ''
-        }`}
-      >
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('home');
-            setLibraryCategory('all');
-            setActiveScreen('main');
-          }}
-          className={`nav-tab ${activeTab === 'home' && activeScreen === 'main' ? 'active' : ''}`}
-        >
-          <div className="nav-pill-wrap">
-            <Play className="w-5 h-5" />
-          </div>
-          <span className="text-[11px] font-bold">Главная</span>
-        </button>
+      {activeScreen !== 'player' && activeScreen !== 'expert' && (
+        <nav className="rex-bottom-nav">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('home');
+              setLibraryCategory('all');
+              setActiveScreen('main');
+            }}
+            className={`nav-tab ${activeTab === 'home' && activeScreen === 'main' ? 'active' : ''}`}
+          >
+            <div className="nav-pill-wrap">
+              <Play className="w-5 h-5" />
+            </div>
+            <span className="text-[11px] font-bold">Главная</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('library');
-            setActiveScreen('main');
-          }}
-          className={`nav-tab ${activeTab === 'library' && activeScreen === 'main' ? 'active' : ''}`}
-        >
-          <div className="nav-pill-wrap">
-            <FileVideo className="w-5 h-5" />
-          </div>
-          <span className="text-[11px] font-bold">Библиотека</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('library');
+              setActiveScreen('main');
+            }}
+            className={`nav-tab ${activeTab === 'library' && activeScreen === 'main' ? 'active' : ''}`}
+          >
+            <div className="nav-pill-wrap">
+              <FileVideo className="w-5 h-5" />
+            </div>
+            <span className="text-[11px] font-bold">Библиотека</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('you');
-            setActiveScreen('main');
-          }}
-          className={`nav-tab ${activeTab === 'you' && activeScreen === 'main' ? 'active' : ''}`}
-        >
-          <div className="nav-pill-wrap">
-            <User className="w-5 h-5" />
-          </div>
-          <span className="text-[11px] font-bold">Профиль</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('you');
+              setActiveScreen('main');
+            }}
+            className={`nav-tab ${activeTab === 'you' && activeScreen === 'main' ? 'active' : ''}`}
+          >
+            <div className="nav-pill-wrap">
+              <User className="w-5 h-5" />
+            </div>
+            <span className="text-[11px] font-bold">Профиль</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveScreen('settings');
-          }}
-          className={`nav-tab ${activeScreen === 'settings' ? 'active' : ''}`}
-        >
-          <div className="nav-pill-wrap">
-            <SettingsIcon className="w-5 h-5" />
-          </div>
-          <span className="text-[11px] font-bold">Настройки</span>
-        </button>
-      </nav>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveScreen('settings');
+            }}
+            className={`nav-tab ${activeScreen === 'settings' ? 'active' : ''}`}
+          >
+            <div className="nav-pill-wrap">
+              <SettingsIcon className="w-5 h-5" />
+            </div>
+            <span className="text-[11px] font-bold">Настройки</span>
+          </button>
+        </nav>
+      )}
 
       {/* ============================== URL MODAL ============================== */}
       {urlModalOpen && (
@@ -12306,6 +12435,8 @@ export default function App() {
                 onClick={() => setUrlModalOpen(false)}
                 className="p-1.5 rounded-full cursor-pointer"
                 style={{ background: 'var(--surface-pill)' }}
+                aria-label="Закрыть"
+                title="Закрыть"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -12418,6 +12549,8 @@ export default function App() {
                 onClick={() => setActiveModal(null)}
                 className="p-1.5 rounded-full cursor-pointer hover:opacity-80"
                 style={{ background: 'var(--surface-pill)' }}
+                aria-label="Закрыть"
+                title="Закрыть"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -12725,7 +12858,10 @@ export default function App() {
                   <div className="p-3.5 rounded-2xl" style={{ background: 'var(--surface-card)' }}>
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <div className="font-bold">Медиатека смартфона & Кэш Vault</div>
-                      <span className="text-[11px] font-mono-code px-2 py-0.5 rounded-full" style={{ background: 'var(--surface-pill)', color: 'var(--text-main)' }}>
+                      <span
+                        className="text-[11px] font-mono-code px-2 py-0.5 rounded-full whitespace-nowrap shrink-0"
+                        style={{ background: 'var(--surface-pill)', color: 'var(--text-main)' }}
+                      >
                         IndexedDB: {userVideos.length} видео
                       </span>
                     </div>

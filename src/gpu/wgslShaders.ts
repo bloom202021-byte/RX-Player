@@ -105,8 +105,14 @@ fn evalSymmetricSad(uv: vec2<f32>, dUV: vec2<f32>, pStep: vec2<f32>) -> f32 {
   let c1W = getLuma(rgb1W);
   let c1E = getLuma(rgb1E);
 
-  let patchSad = abs(c1C - c0C) * 0.24 +
+  let rawPatchSad = abs(c1C - c0C) * 0.24 +
     (abs(c1N - c0N) + abs(c1S - c0S) + abs(c1W - c0W) + abs(c1E - c0E)) * 0.15;
+  let m0 = (c0C + c0N + c0S + c0W + c0E) * 0.2;
+  let m1 = (c1C + c1N + c1S + c1W + c1E) * 0.2;
+  let zsad = abs((c1C - m1) - (c0C - m0)) * 0.24 +
+    (abs((c1N - m1) - (c0N - m0)) + abs((c1S - m1) - (c0S - m0)) +
+     abs((c1W - m1) - (c0W - m0)) + abs((c1E - m1) - (c0E - m0))) * 0.15;
+  let patchSad = mix(rawPatchSad, zsad, 0.58) + abs(m1 - m0) * 0.12;
 
   let chromaSad = fastChromaL1(rgb1C, rgb0C) * 0.18 +
     (fastChromaL1(rgb1N, rgb0N) + fastChromaL1(rgb1S, rgb0S) + fastChromaL1(rgb1W, rgb0W) + fastChromaL1(rgb1E, rgb0E)) * 0.055;
@@ -117,7 +123,7 @@ fn evalSymmetricSad(uv: vec2<f32>, dUV: vec2<f32>, pStep: vec2<f32>) -> f32 {
   let cenS = abs((c1S - c1C) - (c0S - c0C));
   let cenW = abs((c1W - c1C) - (c0W - c0C));
   let cenE = abs((c1E - c1C) - (c0E - c0C));
-  let censusDiff = (cenN + cenS + cenW + cenE) * 0.065;
+  let censusDiff = (cenN + cenS + cenW + cenE) * 0.075;
 
   return patchSad + chromaSad + gradDiff + censusDiff;
 }
@@ -181,8 +187,14 @@ fn cs_flow_level(
   let p1W = getLuma(rgb1W);
   let p1E = getLuma(rgb1E);
 
-  let zeroPatchSad = abs(p1C - p0C) * 0.24 +
+  let zeroRawPatchSad = abs(p1C - p0C) * 0.24 +
     (abs(p1N - p0N) + abs(p1S - p0S) + abs(p1W - p0W) + abs(p1E - p0E)) * 0.15;
+  let zm0 = (p0C + p0N + p0S + p0W + p0E) * 0.2;
+  let zm1 = (p1C + p1N + p1S + p1W + p1E) * 0.2;
+  let zeroZsad = abs((p1C - zm1) - (p0C - zm0)) * 0.24 +
+    (abs((p1N - zm1) - (p0N - zm0)) + abs((p1S - zm1) - (p0S - zm0)) +
+     abs((p1W - zm1) - (p0W - zm0)) + abs((p1E - zm1) - (p0E - zm0))) * 0.15;
+  let zeroPatchSad = mix(zeroRawPatchSad, zeroZsad, 0.58) + abs(zm1 - zm0) * 0.12;
   let zeroChromaSad = fastChromaL1(rgb1C, rgb0C) * 0.18 +
     (fastChromaL1(rgb1N, rgb0N) + fastChromaL1(rgb1S, rgb0S) + fastChromaL1(rgb1W, rgb0W) + fastChromaL1(rgb1E, rgb0E)) * 0.055;
   let zeroGradDiff = (abs((p1E - p1W) - (p0E - p0W)) + abs((p1S - p1N) - (p0S - p0N))) * 0.16;
@@ -191,7 +203,7 @@ fn cs_flow_level(
     abs((p1S - p1C) - (p0S - p0C)) +
     abs((p1W - p1C) - (p0W - p0C)) +
     abs((p1E - p1C) - (p0E - p0C))
-  ) * 0.065;
+  ) * 0.075;
   let zeroSad = zeroPatchSad + zeroChromaSad + zeroGradDiff + zeroCenDiff;
 
   let e0 = abs(p0E - p0W) + abs(p0S - p0N) + abs(p0N + p0S + p0W + p0E - 4.0 * p0C);
@@ -241,6 +253,26 @@ fn cs_flow_level(
       }
     }
 
+    // RIFE IFNet Diagonal Parent Candidates (catches thin moving foreground edges & diagonal bars)
+    if (u.rifeMode == 1 && u.pyrLevel >= 1) {
+      for (var dp: i32 = 0; dp < 4; dp = dp + 1) {
+        var diagOff = vec2<f32>(parentStep.x, parentStep.y);
+        if (dp == 0) { diagOff = vec2<f32>(-parentStep.x, -parentStep.y); }
+        else if (dp == 1) { diagOff = vec2<f32>( parentStep.x, -parentStep.y); }
+        else if (dp == 2) { diagOff = vec2<f32>(-parentStep.x,  parentStep.y); }
+        let candDiag = decodeFlow(textureSampleLevel(u_lastFlowTex, u_samp, clamp(v_uv + diagOff, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rg);
+        if (dot(candDiag - bestVel, candDiag - bestVel) > 0.00020) {
+          let sadDiag = evalSymmetricSad(v_uv, candDiag * maxShift, pStep);
+          let diffDiag = abs(candDiag - pyramidMeanVel);
+          let diagBias = (diffDiag.x + diffDiag.y) * 0.0020;
+          if (sadDiag + diagBias + 0.0008 < bestSad) {
+            bestSad = sadDiag;
+            bestVel = candDiag;
+          }
+        }
+      }
+    }
+
     if (u.pyrLevel <= 2 || u.pyrLevel == 5) {
       let advectedTempUv = clamp(v_uv - 0.5 * pyramidMeanVel * maxShift, vec2<f32>(0.002), vec2<f32>(0.998));
       tempVel = decodeFlow(textureSampleLevel(u_temporalFlowTex, u_samp, advectedTempUv, 0.0).rg);
@@ -252,6 +284,22 @@ fn cs_flow_level(
         if (sadTemp + tempBias + 0.0008 < bestSad) {
           bestSad = sadTemp;
           bestVel = tempVel;
+        }
+      }
+
+      if (u.rifeMode == 1) {
+        let advectedFastUv = clamp(v_uv - 0.85 * pyramidMeanVel * maxShift, vec2<f32>(0.002), vec2<f32>(0.998));
+        var fastTempVel = decodeFlow(textureSampleLevel(u_temporalFlowTex, u_samp, advectedFastUv, 0.0).rg);
+        fastTempVel = clamp(fastTempVel, parMin - vec2<f32>(0.18), parMax + vec2<f32>(0.18));
+        if (dot(fastTempVel - bestVel, fastTempVel - bestVel) > 0.00020) {
+          let sadFastTemp = evalSymmetricSad(v_uv, fastTempVel * maxShift, pStep);
+          let diffFT = abs(fastTempVel - pyramidMeanVel);
+          let fastTempBias = (diffFT.x + diffFT.y) * 0.0016;
+          if (sadFastTemp + fastTempBias + 0.0008 < bestSad) {
+            bestSad = sadFastTemp;
+            bestVel = fastTempVel;
+            tempVel = fastTempVel;
+          }
         }
       }
     }
@@ -353,40 +401,54 @@ fn cs_flow_level(
     }
   }
 
-  // Level 0 Sub-Pixel Lucas-Kanade Gradient Refinement
+  // Level 0 Sub-Pixel Lucas-Kanade Gradient Refinement (2 iterations in RIFE v4.15 mode)
   if (!isStaticBlock && u.pyrLevel == 0 && bestSad > 0.0020) {
-    let lkStep = u.texelStep * 1.05;
-    let uv0 = clamp(v_uv - 0.5 * bestVel * maxShift, vec2<f32>(0.003), vec2<f32>(0.997));
-    let uv1 = clamp(v_uv + 0.5 * bestVel * maxShift, vec2<f32>(0.003), vec2<f32>(0.997));
+    for (var itIdx: i32 = 0; itIdx < 2; itIdx = itIdx + 1) {
+      if (itIdx == 1 && u.rifeMode == 0) { break; }
+      let lkStep = u.texelStep * select(1.05, 0.68, itIdx == 1);
+      let uv0 = clamp(v_uv - 0.5 * bestVel * maxShift, vec2<f32>(0.003), vec2<f32>(0.997));
+      let uv1 = clamp(v_uv + 0.5 * bestVel * maxShift, vec2<f32>(0.003), vec2<f32>(0.997));
 
-    let m0C = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0, 0.0).rgb);
-    let m0E = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>( lkStep.x, 0.0), 0.0).rgb);
-    let m0W = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>(-lkStep.x, 0.0), 0.0).rgb);
-    let m0S = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>(0.0,  lkStep.y), 0.0).rgb);
-    let m0N = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>(0.0, -lkStep.y), 0.0).rgb);
+      let m0C = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0, 0.0).rgb);
+      let m0E = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>( lkStep.x, 0.0), 0.0).rgb);
+      let m0W = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>(-lkStep.x, 0.0), 0.0).rgb);
+      let m0S = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>(0.0,  lkStep.y), 0.0).rgb);
+      let m0N = getLuma(textureSampleLevel(u_prevTex, u_samp, uv0 + vec2<f32>(0.0, -lkStep.y), 0.0).rgb);
 
-    let m1C = getLuma(textureSampleLevel(u_currTex, u_samp, uv1, 0.0).rgb);
-    let m1E = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>( lkStep.x, 0.0), 0.0).rgb);
-    let m1W = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>(-lkStep.x, 0.0), 0.0).rgb);
-    let m1S = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>(0.0,  lkStep.y), 0.0).rgb);
-    let m1N = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>(0.0, -lkStep.y), 0.0).rgb);
+      let m1C = getLuma(textureSampleLevel(u_currTex, u_samp, uv1, 0.0).rgb);
+      let m1E = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>( lkStep.x, 0.0), 0.0).rgb);
+      let m1W = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>(-lkStep.x, 0.0), 0.0).rgb);
+      let m1S = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>(0.0,  lkStep.y), 0.0).rgb);
+      let m1N = getLuma(textureSampleLevel(u_currTex, u_samp, uv1 + vec2<f32>(0.0, -lkStep.y), 0.0).rgb);
 
-    let ix = 0.25 * ((m1E - m1W) + (m0E - m0W));
-    let iy = 0.25 * ((m1S - m1N) + (m0S - m0N));
-    let it = m1C - m0C;
-    let gradMagSq = ix * ix + iy * iy;
-    if (gradMagSq > 0.00035) {
-      let reg = select(0.0035, 0.0045, u.adrenoOpt == 1);
-      var deltaPixels = -it * vec2<f32>(ix, iy) / (gradMagSq + reg);
-      deltaPixels = clamp(deltaPixels, vec2<f32>(-0.75), vec2<f32>(0.75));
-      let deltaVel = (deltaPixels * lkStep) / maxShift;
-      let refinedVel = clamp(bestVel + deltaVel, vec2<f32>(-0.97), vec2<f32>(0.97));
-      let refinedSad = evalSymmetricSad(v_uv, refinedVel * maxShift, pStep);
-      if (refinedSad <= bestSad + 0.0004) {
-        bestVel = refinedVel;
-        bestSad = refinedSad;
+      let ix = 0.25 * ((m1E - m1W) + (m0E - m0W));
+      let iy = 0.25 * ((m1S - m1N) + (m0S - m0N));
+      let it = m1C - m0C;
+      let gradMagSq = ix * ix + iy * iy;
+      if (gradMagSq > 0.00035) {
+        let reg = select(0.0035, 0.0045, u.adrenoOpt == 1);
+        let maxPxClamp = select(0.75, 0.45, itIdx == 1);
+        var deltaPixels = -it * vec2<f32>(ix, iy) / (gradMagSq + reg);
+        deltaPixels = clamp(deltaPixels, vec2<f32>(-maxPxClamp), vec2<f32>(maxPxClamp));
+        let deltaVel = (deltaPixels * lkStep) / maxShift;
+        let refinedVel = clamp(bestVel + deltaVel, vec2<f32>(-0.97), vec2<f32>(0.97));
+        let refinedSad = evalSymmetricSad(v_uv, refinedVel * maxShift, pStep);
+        if (refinedSad <= bestSad + 0.0004) {
+          bestVel = refinedVel;
+          bestSad = refinedSad;
+        }
       }
     }
+  }
+
+  // Disocclusion Forward/Backward Split-Cost Protection (RIFE v4.15):
+  // Covered/uncovered object borders match cleanly in ONE temporal direction even when symmetric SAD sees occlusion.
+  var confSad = bestSad;
+  if (u.rifeMode == 1 && u.pyrLevel <= 1 && bestSad > 0.018) {
+    let shiftUV = bestVel * maxShift;
+    let sadFwdOnly = evalSymmetricSad(v_uv + 0.5 * shiftUV, shiftUV, pStep);
+    let sadBwdOnly = evalSymmetricSad(v_uv - 0.5 * shiftUV, shiftUV, pStep);
+    confSad = min(bestSad, min(sadFwdOnly, sadBwdOnly) * 1.15 + 0.004);
   }
 
   // Structure-Aware Dense Flow Fill-In:
@@ -394,7 +456,7 @@ fn cs_flow_level(
   // they smoothly inherit the coherent parent/neighbor velocity (refCoherent).
   let structureGate = smoothstep(0.0005, 0.0055, max(e0, e1));
   let changeGate = smoothstep(0.0004, 0.0042, zeroSad);
-  let improvementRatio = bestSad / max(zeroSad, 0.0004);
+  let improvementRatio = confSad / max(zeroSad, 0.0004);
   let improvementGate = smoothstep(0.98, 0.70, improvementRatio);
   let localMeasTrust = select(
     structureGate * mix(0.50, 1.0, improvementGate),
@@ -402,8 +464,8 @@ fn cs_flow_level(
     u.pyrLevel == 0
   );
 
-  let matchConf = smoothstep(0.28, 0.012, bestSad) * mix(0.50, 1.0, improvementGate);
-  let cutGuard = select(1.0, smoothstep(0.45, 0.20, bestSad), u.sceneCutProtect == 1);
+  let matchConf = smoothstep(0.28, 0.012, confSad) * mix(0.50, 1.0, improvementGate);
+  let cutGuard = select(1.0, smoothstep(0.45, 0.20, confSad), u.sceneCutProtect == 1);
   let finalConf = clamp(matchConf * cutGuard, 0.0, 1.0);
   let sadErrorNorm = clamp(bestSad * 4.5, 0.0, 1.0);
 
@@ -551,7 +613,7 @@ fn getLuma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.299, 0.587, 0.114));
 }
 
-fn sampleCrispTex(tex: texture_2d<f32>, uv: vec2<f32>, srcTexel: vec2<f32>) -> vec3<f32> {
+fn sampleCrispTex(tex: texture_2d<f32>, uv: vec2<f32>, srcTexel: vec2<f32>, sharpGain: f32) -> vec3<f32> {
   let c = textureSampleLevel(tex, u_samp, uv, 0.0).rgb;
   let texPos = uv / max(srcTexel, vec2<f32>(0.00001));
   let f = fract(texPos);
@@ -565,7 +627,7 @@ fn sampleCrispTex(tex: texture_2d<f32>, uv: vec2<f32>, srcTexel: vec2<f32>) -> v
   let avgN = 0.25 * (n1 + n2 + n3 + n4);
   let nMin = min(c, min(min(n1, n2), min(n3, n4)));
   let nMax = max(c, max(max(n1, n2), max(n3, n4)));
-  return clamp(c + (c - avgN) * (0.24 * subFrac), nMin, nMax);
+  return clamp(c + (c - avgN) * (sharpGain * subFrac), nMin, nMax);
 }
 
 fn gsrFastLanczos2(dSq: f32) -> f32 {
@@ -867,13 +929,15 @@ fn fs_synth(in: VsOut) -> @location(0) vec4<f32> {
     let vSW = clamp(decodeFlow(flowSW.rg), vMinCard, vMaxCard);
     let vSE = clamp(decodeFlow(flowSE.rg), vMinCard, vMaxCard);
     let diagAvg = 0.25 * (vNW + vNE + vSW + vSE);
-    cleanVel = mix(cleanVel, diagAvg, select(0.18, 0.28, isRifeEngine));
+    let diagWeight = select(0.18, 0.24, isRifeEngine) * smoothstep(0.16, 0.02, length(diagAvg - cleanVel));
+    cleanVel = mix(cleanVel, diagAvg, diagWeight);
 
     let sourceAspect = select(16.0 / 9.0, u.sourceTexel.y / max(u.sourceTexel.x, 0.00001), u.sourceTexel.y > 0.0);
     let shiftScaleUV = vec2<f32>(u.maxShift, u.maxShift * clamp(sourceAspect, 0.5, 2.4)) * u.strength;
 
     // Continuous Phase-Aligned Flow Lookup (NO per-pixel RGB branch switching — 100% C1 spatial continuity!)
-    let uvMidLocal = clamp(mappedUV + (0.5 - u.alpha) * (cleanVel * shiftScaleUV) * 0.65, vec2<f32>(0.001), vec2<f32>(0.999));
+    let midPhaseGain = select(0.65, 0.95, isRifeEngine);
+    let uvMidLocal = clamp(mappedUV + (0.5 - u.alpha) * (cleanVel * shiftScaleUV) * midPhaseGain, vec2<f32>(0.001), vec2<f32>(0.999));
     let vMidRaw = decodeFlow(textureSampleLevel(u_flowTex, u_samp, uvMidLocal, 0.0).rg);
     let vMidClamped = clamp(vMidRaw, vMinCard, vMaxCard);
     let midAgree = smoothstep(0.22, 0.02, length(vMidClamped - cleanVel));
@@ -892,41 +956,69 @@ fn fs_synth(in: VsOut) -> @location(0) vec4<f32> {
       cleanVel = mix(cleanVel, trajMean, cascadeGain * trajSym);
     }
 
-    let chosenShiftUV = cleanVel * shiftScaleUV;
-    let uvPrev = clamp(mappedUV - u.alpha * chosenShiftUV, vec2<f32>(0.001), vec2<f32>(0.999));
-    let uvCurr = clamp(mappedUV + (1.0 - u.alpha) * chosenShiftUV, vec2<f32>(0.001), vec2<f32>(0.999));
+    let crispGain = select(0.24, 0.36, isRifeEngine);
+    var chosenShiftUV = cleanVel * shiftScaleUV;
+    var uvPrev = clamp(mappedUV - u.alpha * chosenShiftUV, vec2<f32>(0.001), vec2<f32>(0.999));
+    var uvCurr = clamp(mappedUV + (1.0 - u.alpha) * chosenShiftUV, vec2<f32>(0.001), vec2<f32>(0.999));
 
-    let warpedPrev = sampleCrispTex(u_prevTex, uvPrev, u.sourceTexel);
-    let warpedCurr = sampleCrispTex(u_currTex, uvCurr, u.sourceTexel);
+    var warpedPrev = sampleCrispTex(u_prevTex, uvPrev, u.sourceTexel, crispGain);
+    var warpedCurr = sampleCrispTex(u_currTex, uvCurr, u.sourceTexel, crispGain);
     let wpD = textureSampleLevel(u_prevTex, u_samp, clamp(uvPrev + patchOff, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
     let wcD = textureSampleLevel(u_currTex, u_samp, clamp(uvCurr + patchOff, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
-    let warpErr = length(warpedPrev - warpedCurr) * 0.62 + length(wpD - wcD) * 0.38;
+    var warpErr = length(warpedPrev - warpedCurr) * 0.62 + length(wpD - wcD) * 0.38;
 
-    let flowDiv = (vE.x - vW.x) + (vS.y - vN.y);
-    let velShear = length(vE - vW) + length(vS - vN);
-    let velMag = length(cleanVel);
-    let phaseEnv = 4.0 * u.alpha * (1.0 - u.alpha);
-
-    // Smooth Bidirectional Occlusion Resolver (warpedPrev vs warpedCurr — NEVER rips back to unwarped V=0!)
     let uvPrevHalf = mix(mappedUV, uvPrev, 0.5);
     let uvCurrHalf = mix(mappedUV, uvCurr, 0.5);
     let flowAtPrev = textureSampleLevel(u_flowTex, u_samp, uvPrevHalf, 0.0);
     let flowAtCurr = textureSampleLevel(u_flowTex, u_samp, uvCurrHalf, 0.0);
     let vAtPrev = decodeFlow(flowAtPrev.rg);
     let vAtCurr = decodeFlow(flowAtCurr.rg);
+
+    // RIFE 4.15 Dual-Hypothesis Endpoint Flow Selection on steep motion boundaries
+    if (isRifeEngine && warpErr > 0.055) {
+      let qualPrev = flowAtPrev.b - flowAtPrev.a;
+      let qualCurr = flowAtCurr.b - flowAtCurr.a;
+      let altVel = select(vAtPrev, vAtCurr, qualCurr > qualPrev);
+      let altShift = altVel * shiftScaleUV;
+      let altUvP = clamp(mappedUV - u.alpha * altShift, vec2<f32>(0.001), vec2<f32>(0.999));
+      let altUvC = clamp(mappedUV + (1.0 - u.alpha) * altShift, vec2<f32>(0.001), vec2<f32>(0.999));
+      let altPrevCol = sampleCrispTex(u_prevTex, altUvP, u.sourceTexel, crispGain);
+      let altCurrCol = sampleCrispTex(u_currTex, altUvC, u.sourceTexel, crispGain);
+      let altErr = length(altPrevCol - altCurrCol);
+      if (altErr < warpErr * 0.78) {
+        let altMix = smoothstep(warpErr * 0.80, warpErr * 0.45, altErr) * 0.85;
+        warpedPrev = mix(warpedPrev, altPrevCol, altMix);
+        warpedCurr = mix(warpedCurr, altCurrCol, altMix);
+        uvPrev = mix(uvPrev, altUvP, altMix);
+        uvCurr = mix(uvCurr, altUvC, altMix);
+        cleanVel = mix(cleanVel, altVel, altMix);
+        warpErr = mix(warpErr, altErr, altMix);
+      }
+    }
+
+    let flowDiv = (vE.x - vW.x) + (vS.y - vN.y);
+    let velShear = length(vE - vW) + length(vS - vN);
+    let velMag = length(cleanVel);
+    let phaseEnv = 4.0 * u.alpha * (1.0 - u.alpha);
+
+    // Smooth Bidirectional Occlusion Resolver (warpedPrev vs warpedCurr — 100% C1 continuous de-ghosting!)
     let errPrev = length(vAtPrev - cleanVel) + flowAtPrev.a * 0.50 + (1.0 - flowAtPrev.b) * 0.25;
     let errCurr = length(vAtCurr - cleanVel) + flowAtCurr.a * 0.50 + (1.0 - flowAtCurr.b) * 0.25;
     let occGain = select(1.25, 1.55, isRifeEngine);
-    let occBoundary = smoothstep(0.025, 0.14, warpErr) * smoothstep(0.020, 0.16, velShear + abs(errPrev - errCurr));
+    let occBoundary = smoothstep(0.035, 0.16, warpErr) * smoothstep(0.025, 0.18, velShear + abs(errPrev - errCurr));
     let dirSelect = clamp((errPrev - errCurr) * occGain + flowDiv * 0.35, -0.78, 0.78) * occBoundary;
 
     let baseWeight = clamp(u.alpha + dirSelect * (0.48 + 0.36 * u.haloGuard) * phaseEnv, 0.0, 1.0);
+    let rawTie = (errPrev - errCurr) * 2.2 + flowDiv * 0.50 + (flowAtCurr.b - flowAtPrev.b) * 0.75 + (getLuma(warpedCurr) - getLuma(warpedPrev)) * 0.10;
+    let smoothTie = rawTie / (abs(rawTie) + 0.22);
+    let shiftedBase = clamp(baseWeight + select(0.0, smoothTie * 0.24 * occBoundary * phaseEnv, isRifeEngine), 0.0, 1.0);
+    let edgeDecision = clamp(abs(dirSelect) * 1.25 + select(0.0, 0.28 * occBoundary * abs(smoothTie), isRifeEngine), 0.0, 1.0);
     let cascadeDeghostFloor = select(0.45, 0.62, u.subframeCascade >= 3);
-    // Tear-Free De-Ghosting: when warpedPrev and warpedCurr differ at an occlusion edge, smoothly favor the dominant
-    // warped endpoint (warpedPrev or warpedCurr) instead of mixing 50/50 OR ripping back to unwarped V=0!
+    // Tear-Free De-Ghosting: when warpedPrev and warpedCurr differ at an occlusion edge, decisively favor the clean
+    // warped endpoint instead of mixing 50/50 OR ripping back to unwarped V=0!
     let deghostBias = smoothstep(0.06, 0.24, warpErr) * clamp(cascadeDeghostFloor + (1.0 - cascadeDeghostFloor) * max(u.haloGuard, u.coherenceGuard), 0.35, 1.0);
-    let singleEndpointWeight = smoothstep(0.22, 0.78, baseWeight);
-    let forwardWeight = mix(baseWeight, singleEndpointWeight, deghostBias * 0.75);
+    let singleEndpointWeight = smoothstep(0.22, 0.78, shiftedBase);
+    let forwardWeight = mix(baseWeight, singleEndpointWeight, max(deghostBias * 0.75, select(0.0, edgeDecision * 0.55, isRifeEngine && warpErr > 0.055)));
     let primaryWarped = mix(warpedPrev, warpedCurr, forwardWeight);
 
     // Strict Stationary & Global Scene-Cut Guard ONLY (never triggers on moving objects!)
@@ -947,15 +1039,16 @@ fn fs_synth(in: VsOut) -> @location(0) vec4<f32> {
 
     if (u.useOnnxTex == 1) {
       let onnxCol = textureSampleLevel(u_subframeMidTex, u_samp, mappedUV, 0.0).rgb;
+      let lpStep = u.sourceTexel * 2.75;
       let lpBase =
-        (textureSampleLevel(u_prevTex, u_samp, clamp(uvPrev + vec2<f32>(u.sourceTexel.x * 1.5, 0.0), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb +
-         textureSampleLevel(u_prevTex, u_samp, clamp(uvPrev - vec2<f32>(u.sourceTexel.x * 1.5, 0.0), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb +
-         textureSampleLevel(u_currTex, u_samp, clamp(uvCurr + vec2<f32>(0.0, u.sourceTexel.y * 1.5), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb +
-         textureSampleLevel(u_currTex, u_samp, clamp(uvCurr - vec2<f32>(0.0, u.sourceTexel.y * 1.5), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb) * 0.25;
+        (textureSampleLevel(u_prevTex, u_samp, clamp(uvPrev + vec2<f32>(lpStep.x, 0.0), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb +
+         textureSampleLevel(u_prevTex, u_samp, clamp(uvPrev - vec2<f32>(lpStep.x, 0.0), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb +
+         textureSampleLevel(u_currTex, u_samp, clamp(uvCurr + vec2<f32>(0.0, lpStep.y), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb +
+         textureSampleLevel(u_currTex, u_samp, clamp(uvCurr - vec2<f32>(0.0, lpStep.y), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb) * 0.25;
       let highFreq = (outColor - lpBase) * 0.85;
       let onnxGuided = clamp(onnxCol + highFreq, vec3<f32>(0.0), vec3<f32>(1.0));
       let onnxDiff = length(onnxGuided - outColor);
-      let onnxBlend = clamp(0.32 * (1.0 - deghostBias * 0.80) * (1.0 - smoothstep(0.08, 0.28, onnxDiff)), 0.05, 0.34);
+      let onnxBlend = clamp(0.36 * (1.0 - deghostBias * 0.80) * (1.0 - smoothstep(0.08, 0.28, onnxDiff)), 0.05, 0.38);
       outColor = mix(outColor, onnxGuided, onnxBlend);
     }
 

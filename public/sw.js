@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rex-player-memc-v3.0';
+const CACHE_NAME = 'rex-player-memc-v3.1';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -33,6 +33,11 @@ self.addEventListener('fetch', (event) => {
     (url.protocol !== 'http:' && url.protocol !== 'https:') ||
     url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/ort-wasm/') ||
+    url.pathname.endsWith('.wasm') ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/') ||
     event.request.headers.get('range')
   ) {
     return;

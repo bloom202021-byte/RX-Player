@@ -324,3 +324,18 @@ export async function safeExternalFetch(
 
   throw new UrlValidationError('Превышено максимальное число HTTP-перенаправлений', 502);
 }
+
+export function sanitizeProxyResponseHeaders(
+  upstreamHeaders: Pick<Headers, 'get' | 'has'>
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const isCompressed = Boolean(upstreamHeaders.get('content-encoding') || upstreamHeaders.has('content-encoding'));
+  const forwardHeaders = isCompressed
+    ? ['content-type', 'content-range', 'accept-ranges', 'cache-control']
+    : ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control'];
+  for (const h of forwardHeaders) {
+    const val = upstreamHeaders.get(h);
+    if (val) result[h] = val;
+  }
+  return result;
+}

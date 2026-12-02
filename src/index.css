@@ -228,6 +228,10 @@ body {
   transition: background-color 0.35s var(--m3-standard);
 }
 
+.rex-bottom-nav.hidden {
+  display: none;
+}
+
 .nav-tab {
   display: flex;
   flex-direction: column;
