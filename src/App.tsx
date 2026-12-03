@@ -82,7 +82,8 @@ import { WebGPUMemcEngine, probeWebGPUCapability } from './gpu/webgpuEngine';
 import {
   RifeOnnxEngine,
   runSystemCompatibilityAudit,
-  buildEmbeddedRifeOnnxModel,
+  DEFAULT_RIFE_ONNX_NAME,
+  downloadDefaultRifeOnnx,
   loadCachedOnnxModel,
   saveOnnxModelToCache,
   clearCachedOnnxModel,
@@ -176,6 +177,48 @@ interface AnixartSessionState {
   selectedSourceId: number;
   episodes: AnixartEpisodeItem[];
   selectedEpisodePosition: number;
+}
+
+async function initializeBundledRifeModel(
+  engine: RifeOnnxEngine,
+  backend: ComputeBackendChoice,
+  onStageUpdate: (stages: DiagnosticStageRecord[]) => void,
+  onDownloadProgress?: (receivedBytes: number, totalBytes: number) => void
+): Promise<OnnxModelValidationResult> {
+  const cached = await loadCachedOnnxModel();
+  if (cached && cached.buffer.byteLength >= 1024 * 1024) {
+    const cachedResult = await engine.initAndValidateModel(
+      cached.buffer,
+      cached.info.name,
+      backend,
+      onStageUpdate
+    );
+    if (cachedResult.valid && cachedResult.warmupOutputVerified) return cachedResult;
+  }
+
+  const buffer = await downloadDefaultRifeOnnx(onDownloadProgress);
+  const result = await engine.initAndValidateModel(
+    buffer,
+    DEFAULT_RIFE_ONNX_NAME,
+    backend,
+    onStageUpdate
+  );
+  if (result.valid && result.warmupOutputVerified) {
+    await saveOnnxModelToCache(
+      {
+        id: 'custom_rife_onnx',
+        name: DEFAULT_RIFE_ONNX_NAME,
+        byteSize: result.byteSize,
+        sha256Hex: result.sha256Hex,
+        inputNames: result.inputNames,
+        outputNames: result.outputNames,
+        inputLayout: result.inputLayout,
+        updatedAt: Date.now()
+      },
+      buffer
+    );
+  }
+  return result;
 }
 
 const STAGE_W = 960;
@@ -1502,35 +1545,33 @@ export default function App() {
         return;
       }
 
-      const cached = await loadCachedOnnxModel();
-      if (cancelled) return;
       let res: OnnxModelValidationResult;
-      if (cached) {
-        setHasCachedCustomModel(true);
-        res = await engine.initAndValidateModel(
-          cached.buffer,
-          cached.info.name,
+      try {
+        setModelLoadProgress(0);
+        setModelLoadStatusText('Проверка кэша RIFE и загрузка модели (около 22 МБ)...');
+        res = await initializeBundledRifeModel(
+          engine,
           gpuBackendMode,
           (stages) => {
             if (!cancelled) setDiagnosticStages(stages);
+          },
+          (received, total) => {
+            if (!cancelled && total > 0) {
+              setModelLoadProgress(Math.min(70, Math.round((received / total) * 70)));
+            }
           }
         );
-      } else {
-        setHasCachedCustomModel(false);
-        const embeddedBytes = buildEmbeddedRifeOnnxModel();
-        res = await engine.initAndValidateModel(
-          embeddedBytes.buffer.slice(
-            embeddedBytes.byteOffset,
-            embeddedBytes.byteOffset + embeddedBytes.byteLength
-          ) as ArrayBuffer,
-          'RIFE-4.15-IFNet-MultiScale.onnx',
-          gpuBackendMode,
-          (stages) => {
-            if (!cancelled) setDiagnosticStages(stages);
-          }
-        );
+      } catch (err) {
+        if (cancelled) return;
+        const message = err instanceof Error ? err.message : String(err);
+        setModelLoadStatusText(`Не удалось загрузить RIFE: ${message}`);
+        setModelLoadProgress(null);
+        setIsRunningDiagnostics(false);
+        setLiveEnhancementStats((prev) => ({ ...prev, engineStatus: 'Unsupported Device' }));
+        return;
       }
       if (cancelled) return;
+      setHasCachedCustomModel(true);
       setOnnxValidation(res);
       setDiagnosticStages(res.stages);
       setModelLoadProgress(null);
@@ -1709,38 +1750,42 @@ export default function App() {
     const engine = rifeOnnxEngineRef.current;
     if (!engine) return;
     setIsRunningDiagnostics(true);
-    const embeddedBytes = buildEmbeddedRifeOnnxModel();
-    const buf = embeddedBytes.buffer.slice(
-      embeddedBytes.byteOffset,
-      embeddedBytes.byteOffset + embeddedBytes.byteLength
-    ) as ArrayBuffer;
-    const res = await engine.initAndValidateModel(
-      buf,
-      'RIFE-4.15-IFNet-MultiScale.onnx',
-      gpuBackendMode,
-      (stages) => setDiagnosticStages(stages)
-    );
-    setOnnxValidation(res);
-    setDiagnosticStages(res.stages);
-    setModelLoadProgress(null);
-    setIsRunningDiagnostics(false);
-    if (res.valid && res.warmupOutputVerified) {
-      setModelLoadStatusText(
-        `Model Ready: ${res.modelName} (${res.executionProvider.toUpperCase()} • ${res.warmupInferenceMs} мс)`
+    try {
+      const res = await initializeBundledRifeModel(
+        engine,
+        gpuBackendMode,
+        setDiagnosticStages,
+        (received, total) => {
+          if (total > 0) setModelLoadProgress(Math.min(70, Math.round((received / total) * 70)));
+        }
       );
-      showToast('Многоуровневая модель RIFE 4.15 Multi-Scale ONNX перезагружена и проверена');
-    } else {
-      setModelLoadStatusText(res.errorReason || 'Ошибка инициализации модели');
-      showToast(res.errorReason || 'Ошибка инициализации модели');
+      setOnnxValidation(res);
+      setDiagnosticStages(res.stages);
+      setHasCachedCustomModel(true);
+      if (res.valid && res.warmupOutputVerified) {
+        setModelLoadStatusText(
+          `Model Ready: ${res.modelName} (${res.executionProvider.toUpperCase()} • ${res.warmupInferenceMs} мс)`
+        );
+        showToast(`RIFE-модель загружена и проверена (${res.executionProvider.toUpperCase()})`);
+      } else {
+        setModelLoadStatusText(res.errorReason || 'Ошибка инициализации модели');
+        showToast(res.errorReason || 'Ошибка инициализации модели');
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setModelLoadStatusText(`Не удалось загрузить RIFE: ${message}`);
+      showToast(`Не удалось загрузить RIFE: ${message}`);
+    } finally {
+      setModelLoadProgress(null);
+      setIsRunningDiagnostics(false);
     }
   }, [gpuBackendMode, showToast]);
 
   const handleClearCachedOnnx = useCallback(async () => {
     await clearCachedOnnxModel();
     setHasCachedCustomModel(false);
-    await handleReloadEmbeddedOnnx();
-    showToast('Кэш пользовательской модели в IndexedDB очищен');
-  }, [handleReloadEmbeddedOnnx, showToast]);
+    showToast('Кэш RIFE в IndexedDB очищен; модель будет загружена повторно при следующем запуске');
+  }, [showToast]);
 
   const handleRunDiagnostics = useCallback(async () => {
     const engine = rifeOnnxEngineRef.current;
@@ -1751,30 +1796,14 @@ export default function App() {
       const report = await runSystemCompatibilityAudit();
       setCompatibilityReport(report);
 
-      const cached = await loadCachedOnnxModel();
-      let res: OnnxModelValidationResult;
-      if (cached) {
-        setHasCachedCustomModel(true);
-        res = await engine.initAndValidateModel(
-          cached.buffer,
-          cached.info.name,
-          gpuBackendMode,
-          (stages) => setDiagnosticStages(stages)
-        );
-      } else {
-        setHasCachedCustomModel(false);
-        const embeddedBytes = buildEmbeddedRifeOnnxModel();
-        const buf = embeddedBytes.buffer.slice(
-          embeddedBytes.byteOffset,
-          embeddedBytes.byteOffset + embeddedBytes.byteLength
-        ) as ArrayBuffer;
-        res = await engine.initAndValidateModel(
-          buf,
-          'RIFE-4.15-IFNet-MultiScale.onnx',
-          gpuBackendMode,
-          (stages) => setDiagnosticStages(stages)
-        );
-      }
+      const res = await initializeBundledRifeModel(
+        engine,
+        gpuBackendMode,
+        setDiagnosticStages,
+        (received, total) => {
+          if (total > 0) setModelLoadProgress(Math.min(70, Math.round((received / total) * 70)));
+        }
+      );
       setOnnxValidation(res);
       setDiagnosticStages(res.stages);
       setIsRunningDiagnostics(false);
@@ -10300,7 +10329,7 @@ export default function App() {
             hasCachedCustomModel,
             onUploadOnnxFile: handleUploadOnnxFile,
             onDownloadOnnxUrl: handleDownloadOnnxUrl,
-            onReloadEmbeddedOnnx: handleReloadEmbeddedOnnx,
+            onReloadDefaultRifeOnnx: handleReloadEmbeddedOnnx,
             onClearCachedOnnx: handleClearCachedOnnx
           }}
           interpEnabled={interpEnabled}

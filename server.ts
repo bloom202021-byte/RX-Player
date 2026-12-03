@@ -17,6 +17,8 @@ const ANIXART_UA =
   'AnixartApp/9.0 BETA 5-25062213 (Android 13; SDK 33; arm64-v8a; Xiaomi M2102J20SG; ru)';
 const BROWSER_UA =
   'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+const DEFAULT_RIFE_MODEL_URL =
+  'https://huggingface.co/walterlow/RIFE_fp32_timestep/resolve/ee09066f9822f8b28b8477a1b4cc30f19d607590/RIFE_fp32_timestep.onnx';
 
 const ANIXART_API_BASES = [
   'https://api.anixart.tv',
@@ -367,6 +369,64 @@ async function startServer() {
       }
     })
   );
+
+  // Serve the pinned RIFE model same-origin so phone browsers do not depend on
+  // cross-origin access to Hugging Face's signed Xet redirect.
+  app.get('/api/models/rife', async (_req, res) => {
+    try {
+      const upstream = await safeExternalFetch(DEFAULT_RIFE_MODEL_URL, {
+        headers: { 'User-Agent': BROWSER_UA },
+        timeoutMs: 120000
+      });
+      if (!upstream.ok || !upstream.body) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).send(`RIFE model download failed (HTTP ${upstream.status})`);
+        return;
+      }
+
+      const contentLength = Number(upstream.headers.get('content-length') || 0);
+      if (contentLength > 64 * 1024 * 1024) {
+        await upstream.body.cancel().catch(() => {});
+        res.status(502).send('RIFE model exceeds the 64 MB limit');
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      if (contentLength > 0) res.setHeader('Content-Length', String(contentLength));
+
+      const reader = upstream.body.getReader();
+      let transferredBytes = 0;
+      let clientAborted = false;
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          clientAborted = true;
+          void reader.cancel();
+        }
+      });
+      while (!clientAborted && !res.writableEnded) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        transferredBytes += value.byteLength;
+        if (transferredBytes > 64 * 1024 * 1024) {
+          await reader.cancel();
+          if (!res.headersSent) res.status(502).send('RIFE model exceeds the 64 MB limit');
+          else res.destroy();
+          return;
+        }
+        if (!res.write(Buffer.from(value))) {
+          await new Promise<void>((resolve) => res.once('drain', resolve));
+        }
+      }
+      if (!clientAborted && !res.writableEnded) res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).send(err instanceof Error ? err.message : 'RIFE model download failed');
+      }
+    }
+  });
 
   // 1. Anixart Release & Episode Directory Endpoint
   app.get('/api/anixart/release/:releaseId', async (req, res) => {

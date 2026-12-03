@@ -59,7 +59,7 @@ export interface VideoEnhancementPanelProps {
   hasCachedCustomModel: boolean;
   onUploadOnnxFile: (file: File) => void;
   onDownloadOnnxUrl: (url: string) => void;
-  onReloadEmbeddedOnnx: () => void;
+  onReloadDefaultRifeOnnx: () => void;
   onClearCachedOnnx: () => void;
 }
 
@@ -91,7 +91,7 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
   hasCachedCustomModel,
   onUploadOnnxFile,
   onDownloadOnnxUrl,
-  onReloadEmbeddedOnnx,
+  onReloadDefaultRifeOnnx,
   onClearCachedOnnx
 }) => {
   const onnxFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -600,12 +600,12 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
 
           <button
             type="button"
-            onClick={onReloadEmbeddedOnnx}
+            onClick={onReloadDefaultRifeOnnx}
             className="min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             style={{ background: 'var(--surface-card)', border: '1px solid var(--border-soft)' }}
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>Встроенная RIFE 4.15 Multi-Scale ONNX</span>
+            <span>Загрузить настоящую модель RIFE ONNX</span>
           </button>
 
           {hasCachedCustomModel && (

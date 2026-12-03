@@ -30,8 +30,10 @@ import {
 } from '../src/ai/webCodecsPipeline';
 import {
   buildEmbeddedRifeOnnxModel,
+  computeSha256Hex,
   isValidWasmBinary,
-  parseOnnxModelProto
+  parseOnnxModelProto,
+  resolveOnnxInputLayouts
 } from '../src/ai/rifeOnnxEngine';
 
 test('serverUrlGuard blocks loopback, private, link-local, metadata, and IPv4-mapped IPv6 addresses', () => {
@@ -206,7 +208,7 @@ test('webCodecsPipeline resolves canonical FPS, dimensions, and Adreno governor 
   assert.equal(afterReset.degradationLevel, 0);
 });
 
-test('embedded RIFE ONNX protobuf model builds and parses cleanly as 5x5 Multi-Scale IFNet', () => {
+test('legacy generated ONNX test fixture parses as a valid multi-scale graph', () => {
   const bytes = buildEmbeddedRifeOnnxModel();
   const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
   const inspection = parseOnnxModelProto(buf);
@@ -224,6 +226,42 @@ test('embedded RIFE ONNX protobuf model builds and parses cleanly as 5x5 Multi-S
   assert.deepEqual(inspection.inputs[0].shape, [1, 7, 'H', 'W']);
   assert.equal(inspection.outputs.length, 1);
   assert.deepEqual(inspection.outputs[0].shape, [1, 3, 'H', 'W']);
+});
+
+test('ONNX input detection supports real RIFE models with scalar timestep input', () => {
+  assert.deepEqual(
+    resolveOnnxInputLayouts(
+      ['input', 'timestep'],
+      [
+        { name: 'input', elemType: 'float32', shape: ['N', 'C', 'H', 'W'] },
+        { name: 'timestep', elemType: 'float32', shape: [] }
+      ]
+    ),
+    ['unified_6ch_t']
+  );
+  assert.deepEqual(
+    resolveOnnxInputLayouts(
+      ['input'],
+      [{ name: 'input', elemType: 'float32', shape: ['N', 'C', 'H', 'W'] }]
+    ),
+    ['unified_7ch', 'unified_6ch']
+  );
+});
+
+test('SHA-256 fallback produces stable checksum prefixes', async () => {
+  const bytes = new TextEncoder().encode('abc');
+  const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+  try {
+    assert.equal(await computeSha256Hex(buffer), 'ba7816bf8f01cfea');
+  } finally {
+    if (cryptoDescriptor) {
+      Object.defineProperty(globalThis, 'crypto', cryptoDescriptor);
+    } else {
+      delete (globalThis as { crypto?: Crypto }).crypto;
+    }
+  }
 });
 
 test('resolveOnnxInferenceDims computes aligned high-res and eco-thermal ONNX dimensions', () => {

@@ -257,7 +257,7 @@ export const DEFAULT_APP_SETTINGS: PersistedAppSettings = {
   interpMultiplierMode: 'auto',
   performanceProfile: 'balanced',
   processingResMode: 'auto',
-  rifeEngineMode: 'hybrid_webgpu_ifnet',
+  rifeEngineMode: 'onnx_runtime_rife',
   autoPerfScaling: true,
   useWebCodecsDecoder: true,
   lastActiveVideoId: ''
