@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">REX Player</string>
+    <string name="title_activity_main">REX Player</string>
+    <string name="package_name">com.rexplayer.player</string>
+    <string name="custom_url_scheme">com.rexplayer.player</string>
+</resources>

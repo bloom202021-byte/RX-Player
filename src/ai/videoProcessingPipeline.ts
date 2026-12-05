@@ -1,3 +1,4 @@
+// Shared frame-rate, processing-resolution, and GPU-governor helpers.
 import {
   ActiveComputeBackend,
   EngineStatusIndicator,
@@ -10,14 +11,13 @@ export interface LivePerformanceStatistics {
   originalFps: number;
   targetFps: number;
   actualRenderFps: number;
-  activeMultiplier: 1 | 2 | 3 | 4;
+  activeMultiplier: number;
   inferenceTimeMs: number;
   frameLatencyMs: number;
   audioDriftMs: number;
   activeBackend: ActiveComputeBackend;
   processingResolution: string;
   droppedFrames: number;
-  webCodecsActive: boolean;
   degradationLevel: 0 | 1 | 2 | 3;
   degradationReason: string;
   engineStatus: EngineStatusIndicator;
@@ -158,85 +158,6 @@ export function resolveProcessingDimensions(
 }
 
 /**
- * Hardware-accelerated WebCodecs VideoFrame extractor with deterministic GPU memory cleanup.
- * Extracts VideoFrame instances when supported by the browser, and guarantees .close() on every frame
- * so Adreno GPU memory never leaks during playback, seeking, or video switching.
- */
-export class WebCodecsFrameExtractor {
-  private lastExtractedTimestampUs = -1;
-  private extractedFramesCount = 0;
-  private activeWebCodecs = false;
-
-  public get isWebCodecsActive(): boolean {
-    return this.activeWebCodecs;
-  }
-
-  public get totalExtractedFrames(): number {
-    return this.extractedFramesCount;
-  }
-
-  /**
-   * Captures a hardware-backed WebCodecs VideoFrame from HTMLVideoElement when supported,
-   * invokes the consumer callback (e.g. WebGPU importExternalTexture / copyExternalImageToTexture),
-   * and immediately closes the VideoFrame to prevent VRAM leaks.
-   */
-  public captureAndConsumeVideoFrame(
-    video: HTMLVideoElement,
-    consumeFn: (frameSource: HTMLVideoElement, timestampUs: number, usedWebCodecs: boolean) => void
-  ): boolean {
-    const VideoFrameCtor = (
-      window as unknown as {
-        VideoFrame?: new (source: HTMLVideoElement) => {
-          timestamp: number;
-          codedWidth: number;
-          codedHeight: number;
-          close: () => void;
-        };
-      }
-    ).VideoFrame;
-
-    if (typeof VideoFrameCtor === 'function' && video.readyState >= 2) {
-      let frame: {
-        timestamp: number;
-        codedWidth: number;
-        codedHeight: number;
-        close: () => void;
-      } | null = null;
-      try {
-        frame = new VideoFrameCtor(video);
-        const tsUs = typeof frame.timestamp === 'number' ? frame.timestamp : Math.round(video.currentTime * 1e6);
-        this.lastExtractedTimestampUs = tsUs;
-        this.extractedFramesCount += 1;
-        this.activeWebCodecs = true;
-        consumeFn(video, tsUs, true);
-        return true;
-      } catch {
-        this.activeWebCodecs = false;
-      } finally {
-        if (frame) {
-          try {
-            frame.close();
-          } catch {
-            // Ignore close errors
-          }
-        }
-      }
-    }
-
-    this.activeWebCodecs = false;
-    const fallbackTsUs = Math.round((video.currentTime || 0) * 1e6);
-    this.lastExtractedTimestampUs = fallbackTsUs;
-    consumeFn(video, fallbackTsUs, false);
-    return false;
-  }
-
-  public reset(): void {
-    this.lastExtractedTimestampUs = -1;
-    this.activeWebCodecs = false;
-  }
-}
-
-/**
  * Automatic Performance & Audio Synchronization Governor for Qualcomm Adreno GPUs.
  * Monitors frame latency, inference time, and audio/video PTS drift, automatically scaling
  * down resolution, multiplier, or temporarily bypassing interpolation if the device cannot keep up.
@@ -270,7 +191,8 @@ export class AdrenoPerformanceGovernor {
     frameLatencyMs: number,
     targetFps: number,
     audioDriftMs: number,
-    autoScalingEnabled: boolean
+    autoScalingEnabled: boolean,
+    neuralInterpolationActive = false
   ): {
     degradationLevel: 0 | 1 | 2 | 3;
     degradationReason: string;
@@ -306,7 +228,11 @@ export class AdrenoPerformanceGovernor {
     if (isOverBudget) {
       this.overloadCounter += 1;
       this.recoveryCounter = 0;
-      if (this.overloadCounter >= 18) {
+      // ONNX inference has a much higher per-frame cost than the optical-flow
+      // path. React sooner so a phone does not spend several seconds visibly
+      // dropping frames before adaptive resolution/FPS takes effect.
+      const overloadLimit = neuralInterpolationActive ? 4 : 18;
+      if (this.overloadCounter >= overloadLimit) {
         this.overloadCounter = 0;
         if (Math.abs(this.smoothedAudioDriftMs) > 65) {
           this.degradationLevel = 3;
@@ -381,19 +307,14 @@ export function resolveGovernorEffectiveTargetFps(
 }
 
 export function shouldUseOnnxSynthTexture(params: {
-  rifeEngineMode: string;
-  gpuBackendMode: string;
   shaderMode: number;
   alpha: number;
   onnxReady: boolean;
   onnxPairKey: string;
   activePairKey: string;
 }): boolean {
-  const onnxModeActive =
-    params.rifeEngineMode === 'onnx_runtime_rife' || params.gpuBackendMode === 'wasm';
   return (
-    onnxModeActive &&
-    params.shaderMode >= 2 &&
+    params.shaderMode === 3 &&
     params.alpha > 0.005 &&
     params.alpha < 0.995 &&
     params.onnxReady &&

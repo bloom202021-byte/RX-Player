@@ -100,9 +100,7 @@ export interface PersistedAppSettings {
   interpMultiplierMode: 'auto' | 2 | 3 | 4;
   performanceProfile: 'performance' | 'balanced' | 'quality';
   processingResMode: 'auto' | '540p' | '720p' | '1080p';
-  rifeEngineMode: 'hybrid_webgpu_ifnet' | 'onnx_runtime_rife';
   autoPerfScaling: boolean;
-  useWebCodecsDecoder: boolean;
   lastActiveVideoId: string;
 }
 
@@ -257,9 +255,7 @@ export const DEFAULT_APP_SETTINGS: PersistedAppSettings = {
   interpMultiplierMode: 'auto',
   performanceProfile: 'balanced',
   processingResMode: 'auto',
-  rifeEngineMode: 'onnx_runtime_rife',
   autoPerfScaling: true,
-  useWebCodecsDecoder: true,
   lastActiveVideoId: ''
 };
 

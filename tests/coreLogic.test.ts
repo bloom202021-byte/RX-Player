@@ -27,14 +27,14 @@ import {
   resolveOnnxInferenceDims,
   resolveProcessingDimensions,
   shouldUseOnnxSynthTexture
-} from '../src/ai/webCodecsPipeline';
+} from '../src/ai/videoProcessingPipeline';
 import {
-  buildEmbeddedRifeOnnxModel,
   computeSha256Hex,
   isValidWasmBinary,
   parseOnnxModelProto,
   resolveOnnxInputLayouts
 } from '../src/ai/rifeOnnxEngine';
+import { buildEmbeddedRifeOnnxModel } from './fixtures/embeddedRifeModel';
 
 test('serverUrlGuard blocks loopback, private, link-local, metadata, and IPv4-mapped IPv6 addresses', () => {
   const blocked = [
@@ -177,7 +177,7 @@ test('persistence defaults and legacy deband/lut percentage migration work clean
   assert.equal(store.has('rex_player_settings_v2'), false);
 });
 
-test('webCodecsPipeline resolves canonical FPS, dimensions, and Adreno governor hysteresis', () => {
+test('video processing pipeline resolves canonical FPS, dimensions, and Adreno governor hysteresis', () => {
   const fpsPlan = resolveCanonicalTargetFps(23.976, 'auto', 120, 'quality', true, 0);
   assert.equal(fpsPlan.canonicalSourceFps, 24);
   assert.equal(fpsPlan.multiplier, 4);
@@ -208,7 +208,23 @@ test('webCodecsPipeline resolves canonical FPS, dimensions, and Adreno governor 
   assert.equal(afterReset.degradationLevel, 0);
 });
 
-test('legacy generated ONNX test fixture parses as a valid multi-scale graph', () => {
+test('RIFE governor reduces load after sustained ONNX pressure sooner than optical-flow mode', () => {
+  const rifeGovernor = new AdrenoPerformanceGovernor();
+  let rifeState = rifeGovernor.updateMetrics(28, 32, 60, 0, true, true);
+  for (let i = 0; i < 10; i++) {
+    rifeState = rifeGovernor.updateMetrics(28, 32, 60, 0, true, true);
+  }
+  assert.ok(rifeState.degradationLevel >= 1);
+
+  const flowGovernor = new AdrenoPerformanceGovernor();
+  let flowState = flowGovernor.updateMetrics(28, 32, 60, 0, true, false);
+  for (let i = 0; i < 10; i++) {
+    flowState = flowGovernor.updateMetrics(28, 32, 60, 0, true, false);
+  }
+  assert.equal(flowState.degradationLevel, 0);
+});
+
+test('test-only synthetic ONNX fixture parses as a multi-scale graph', () => {
   const bytes = buildEmbeddedRifeOnnxModel();
   const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
   const inspection = parseOnnxModelProto(buf);
@@ -235,6 +251,16 @@ test('ONNX input detection supports real RIFE models with scalar timestep input'
       [
         { name: 'input', elemType: 'float32', shape: ['N', 'C', 'H', 'W'] },
         { name: 'timestep', elemType: 'float32', shape: [] }
+      ]
+    ),
+    ['unified_6ch_t']
+  );
+  assert.deepEqual(
+    resolveOnnxInputLayouts(
+      ['input', 'timestep'],
+      [
+        { name: 'input', elemType: 'float32', shape: ['N', 'C', 'H', 'W'] },
+        { name: 'timestep', elemType: 'float32', shape: [1] }
       ]
     ),
     ['unified_6ch_t']
@@ -308,8 +334,6 @@ test('render FPS smoothing, governor throttling, ONNX render gate, and VRAM acco
 
   assert.equal(
     shouldUseOnnxSynthTexture({
-      rifeEngineMode: 'onnx_runtime_rife',
-      gpuBackendMode: 'auto',
       shaderMode: 3,
       alpha: 0.5,
       onnxReady: true,
@@ -321,8 +345,6 @@ test('render FPS smoothing, governor throttling, ONNX render gate, and VRAM acco
   // Endpoints and mismatched pair keys must never render stale ONNX frames
   assert.equal(
     shouldUseOnnxSynthTexture({
-      rifeEngineMode: 'onnx_runtime_rife',
-      gpuBackendMode: 'auto',
       shaderMode: 3,
       alpha: 0.0,
       onnxReady: true,
@@ -333,12 +355,21 @@ test('render FPS smoothing, governor throttling, ONNX render gate, and VRAM acco
   );
   assert.equal(
     shouldUseOnnxSynthTexture({
-      rifeEngineMode: 'onnx_runtime_rife',
-      gpuBackendMode: 'auto',
       shaderMode: 3,
       alpha: 0.5,
       onnxReady: true,
       onnxPairKey: 'demo:11:0.50',
+      activePairKey: 'demo:12:0.50'
+    }),
+    false
+  );
+  // Optical-flow modes must not pay the cost of ONNX synthesis.
+  assert.equal(
+    shouldUseOnnxSynthTexture({
+      shaderMode: 2,
+      alpha: 0.5,
+      onnxReady: true,
+      onnxPairKey: 'demo:12:0.50',
       activePairKey: 'demo:12:0.50'
     }),
     false

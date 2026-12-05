@@ -9,7 +9,6 @@ import {
   Download,
   FileUp,
   Gauge,
-  HardDrive,
   Layers,
   Play,
   RefreshCw,
@@ -26,10 +25,9 @@ import {
   OnnxModelValidationResult,
   PerformanceProfileMode,
   ProcessingResolutionMode,
-  RifeEngineMode,
   SystemCompatibilityReport
 } from './rifeOnnxEngine';
-import { LivePerformanceStatistics } from './webCodecsPipeline';
+import { LivePerformanceStatistics } from './videoProcessingPipeline';
 
 export interface VideoEnhancementPanelProps {
   interpEnabled: boolean;
@@ -42,12 +40,8 @@ export interface VideoEnhancementPanelProps {
   onChangeProcessingRes: (res: ProcessingResolutionMode) => void;
   computeBackend: ComputeBackendChoice;
   onChangeComputeBackend: (backend: ComputeBackendChoice) => void;
-  rifeEngineMode: RifeEngineMode;
-  onChangeRifeEngineMode: (mode: RifeEngineMode) => void;
   autoPerfScaling: boolean;
   onToggleAutoPerfScaling: (enabled: boolean) => void;
-  useWebCodecsDecoder: boolean;
-  onToggleWebCodecsDecoder: (enabled: boolean) => void;
   compatibilityReport: SystemCompatibilityReport | null;
   onnxValidation: OnnxModelValidationResult | null;
   diagnosticStages: DiagnosticStageRecord[];
@@ -74,12 +68,8 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
   onChangeProcessingRes,
   computeBackend,
   onChangeComputeBackend,
-  rifeEngineMode,
-  onChangeRifeEngineMode,
   autoPerfScaling,
   onToggleAutoPerfScaling,
-  useWebCodecsDecoder,
-  onToggleWebCodecsDecoder,
   compatibilityReport,
   onnxValidation,
   diagnosticStages,
@@ -119,7 +109,7 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
       bg: 'var(--surface-elevated)',
       text: 'var(--text-main)',
       border: 'var(--border-strong)',
-      subtitle: 'Аппаратный синтез промежуточных кадров RIFE на GPU (Adreno / WebGPU / WebGL2)'
+      subtitle: 'GPU backend активен; отдельные ONNX-операторы могут выполняться на CPU'
     },
     'CPU Processing': {
       bg: 'var(--surface-elevated)',
@@ -183,7 +173,9 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
             </div>
             <div className="text-[11px] truncate" style={{ color: 'var(--text-sub)' }}>
               Qualcomm Snapdragon & Adreno GPU • WebGPU • ONNX Runtime Web{' '}
-              {compatibilityReport?.onnxRuntimeVersion ? `v${compatibilityReport.onnxRuntimeVersion}` : ''} • WebCodecs
+              {compatibilityReport?.onnxRuntimeVersion
+                ? `v${compatibilityReport.onnxRuntimeVersion}`
+                : ''}
             </div>
           </div>
         </div>
@@ -268,7 +260,7 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
             <span>Статистика производительности в реальном времени</span>
           </div>
           <span className="text-[11px] font-mono-code tabular-nums" style={{ color: 'var(--text-sub)' }}>
-            {liveStats.webCodecsActive ? 'Декодер: WebCodecs VideoFrame' : 'Декодер: HTMLVideoElement rVFC'}
+            Захват кадров: HTMLVideoElement + requestVideoFrameCallback
           </span>
         </div>
 
@@ -282,7 +274,9 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
             </span>
             <span className="text-xs font-bold">
               {liveStats.originalFps} → {interpEnabled ? liveStats.targetFps : liveStats.originalFps} FPS (
-              {interpEnabled ? `${liveStats.activeMultiplier}x` : '1x'})
+              {interpEnabled ? `${Number.isInteger(liveStats.activeMultiplier)
+                ? liveStats.activeMultiplier
+                : liveStats.activeMultiplier.toFixed(1)}x` : '1x'})
             </span>
           </div>
 
@@ -435,11 +429,13 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
           style={{ background: 'var(--surface-elevated)', border: '1px solid var(--border-soft)' }}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-bold">Вычислительное устройство (GPU / CPU Backend)</span>
+            <span className="text-xs font-bold">Вычислительный backend</span>
             <span className="text-[11px] font-mono-code" style={{ color: 'var(--text-sub)' }}>
-              {computeBackend === 'webgpu' || computeBackend === 'webgl2'
-                ? 'Строгий GPU (без CPU)'
-                : 'Авто-приоритет GPU'}
+              {computeBackend === 'auto'
+                ? 'Приоритет WebGPU → WebGL2 → WASM'
+                : computeBackend === 'wasm'
+                  ? 'WASM на CPU'
+                  : `${computeBackend.toUpperCase()} • возможен CPU fallback`}
             </span>
           </div>
           <div className="grid grid-cols-4 gap-1.5">
@@ -466,7 +462,7 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
         </div>
       </div>
 
-      {/* RIFE Model Architecture Mode & ONNX File / URL Manager */}
+      {/* ONNX File / URL Manager */}
       <div
         className="p-3 rounded-2xl flex flex-col gap-2.5"
         style={{ background: 'var(--surface-elevated)', border: '1px solid var(--border-soft)' }}
@@ -474,7 +470,7 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 text-xs font-bold">
             <Layers className="w-3.5 h-3.5" />
-            <span>Выбор модели интерполяции RIFE 4.x и управление ONNX</span>
+            <span>RIFE ONNX — управление моделью</span>
           </div>
           {onnxValidation && (
             <span
@@ -492,31 +488,10 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => onChangeRifeEngineMode('hybrid_webgpu_ifnet')}
-            className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 cursor-pointer ${
-              rifeEngineMode === 'hybrid_webgpu_ifnet' ? 'rex-seg-btn active' : 'rex-seg-btn'
-            }`}
-          >
-            <span>Гибрид: WebGPU IFNet (WGSL FP16) + RIFE ONNX</span>
-            <span className="text-[10px] font-mono-code opacity-80">60–144 FPS</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeRifeEngineMode('onnx_runtime_rife')}
-            className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 cursor-pointer ${
-              rifeEngineMode === 'onnx_runtime_rife' ? 'rex-seg-btn active' : 'rex-seg-btn'
-            }`}
-          >
-            <span>Прямой инференс: ONNX Runtime Web RIFE</span>
-            <span className="text-[10px] font-mono-code opacity-80">
-              {onnxValidation ? onnxValidation.modelName : 'RIFE 4.15 ONNX'}
-            </span>
-          </button>
-        </div>
+        <p className="text-[11px] leading-snug" style={{ color: 'var(--text-sub)' }}>
+          Используется реальный RIFE ONNX-инференс; провайдер вычислений выбирается ниже.
+          Оптический поток и каскад доступны как отдельные режимы обработки.
+        </p>
 
         {/* Validated ONNX Tensor & Graph Metadata Summary */}
         {onnxValidation && (
@@ -651,8 +626,8 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
         )}
       </div>
 
-      {/* Hardware Protection & WebCodecs Toggles */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+      {/* Hardware Protection */}
+      <div className="grid grid-cols-1 gap-2">
         <button
           type="button"
           onClick={() => onToggleAutoPerfScaling(!autoPerfScaling)}
@@ -662,9 +637,9 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <ShieldCheck className="w-4 h-4 shrink-0" />
             <div className="min-w-0">
-              <div className="text-xs font-bold truncate">Авто-снижение нагрузки (Adreno Thermal Guard)</div>
+              <div className="text-xs font-bold truncate">Автоадаптация нагрузки</div>
               <div className="text-[11px] truncate" style={{ color: 'var(--text-sub)' }}>
-                Защита от перегрузки GPU, пропуска кадров и рассинхрона аудио
+                Снижает разрешение и целевой FPS при перегрузке или рассинхроне
               </div>
             </div>
           </div>
@@ -673,25 +648,6 @@ export const VideoEnhancementPanel: React.FC<VideoEnhancementPanelProps> = ({
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => onToggleWebCodecsDecoder(!useWebCodecsDecoder)}
-          className="min-h-[44px] p-3 rounded-2xl flex items-center justify-between gap-2 text-left cursor-pointer"
-          style={{ background: 'var(--surface-elevated)', border: '1px solid var(--border-soft)' }}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <HardDrive className="w-4 h-4 shrink-0" />
-            <div className="min-w-0">
-              <div className="text-xs font-bold truncate">Аппаратный декодер WebCodecs VideoFrame</div>
-              <div className="text-[11px] truncate" style={{ color: 'var(--text-sub)' }}>
-                Прямой захват кадров с автоматическим освобождением GPU-памяти
-              </div>
-            </div>
-          </div>
-          <span className="text-xs font-mono-code font-bold shrink-0">
-            {useWebCodecsDecoder ? 'ВКЛ' : 'ВЫКЛ'}
-          </span>
-        </button>
       </div>
 
       {/* Dedicated Full Diagnostics Console with Run Diagnostics Button */}

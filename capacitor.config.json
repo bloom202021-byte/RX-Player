@@ -1,0 +1,16 @@
+{
+  "appId": "com.rexplayer.player",
+  "appName": "REX Player",
+  "webDir": "dist",
+  "backgroundColor": "#141418",
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "disable",
+      "hidden": true,
+      "style": "DARK"
+    }
+  }
+}

@@ -12,7 +12,6 @@ import {
   Layers,
   Gauge
 } from 'lucide-react';
-import type { RifeEngineMode } from '../ai/rifeOnnxEngine';
 
 export type UnifiedAiProfileId = 'auto' | 'performance' | 'balanced' | 'quality' | 'anime';
 
@@ -26,8 +25,6 @@ export interface PlayerAiBottomSheetProps {
   onToggleInterpEnabled: (enabled: boolean) => void;
   interpMode: 'rife' | 'optical' | 'blend' | 'off';
   onChangeInterpMode: (mode: 'rife' | 'optical' | 'blend' | 'off') => void;
-  rifeEngineMode: RifeEngineMode;
-  onChangeRifeEngineMode: (mode: RifeEngineMode) => void;
   subframeCascadeEnabled: boolean;
   onChangeSubframeCascadeEnabled: (enabled: boolean) => void;
   subframeCascadeMode: 'auto' | '2x' | '3x' | '4x';
@@ -39,7 +36,7 @@ export interface PlayerAiBottomSheetProps {
   effectiveTargetFps: number;
   detectedDisplayHz: number;
 
-  // AI Super Resolution
+  // GPU upscaling
   upscaleEnabled: boolean;
   onToggleUpscaleEnabled: (enabled: boolean) => void;
   upscaleFactor: 'auto' | 1.5 | 2.0 | 4.0;
@@ -74,8 +71,6 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
   onToggleInterpEnabled,
   interpMode,
   onChangeInterpMode,
-  rifeEngineMode,
-  onChangeRifeEngineMode,
   subframeCascadeEnabled,
   onChangeSubframeCascadeEnabled,
   onChangeSubframeCascadeMode,
@@ -109,32 +104,25 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
   if (!open) return null;
 
   // Determine active simplified interpolation mode pill
-  const currentInterpSelection: 'auto' | 'rife' | 'memc' | 'hybrid' =
+  const currentInterpSelection: 'rife' | 'memc' | 'cascade' =
     interpMode === 'optical'
       ? 'memc'
-      : rifeEngineMode === 'onnx_runtime_rife'
-        ? 'rife'
-        : subframeCascadeEnabled
-          ? 'hybrid'
-          : 'auto';
+      : subframeCascadeEnabled
+        ? 'cascade'
+        : 'rife';
 
-  const handleSelectSimpleInterpMode = (sel: 'auto' | 'rife' | 'memc' | 'hybrid') => {
+  const handleSelectSimpleInterpMode = (sel: 'rife' | 'memc' | 'cascade') => {
     if (!interpEnabled) {
       onToggleInterpEnabled(true);
     }
-    if (sel === 'auto') {
+    if (sel === 'rife') {
       onChangeInterpMode('rife');
-      onChangeRifeEngineMode('hybrid_webgpu_ifnet');
       onChangeSubframeCascadeEnabled(false);
-      onChangeSubframeCascadeMode('auto');
-    } else if (sel === 'rife') {
-      onChangeInterpMode('rife');
-      onChangeRifeEngineMode('onnx_runtime_rife');
     } else if (sel === 'memc') {
       onChangeInterpMode('optical');
-    } else if (sel === 'hybrid') {
+      onChangeSubframeCascadeEnabled(false);
+    } else {
       onChangeInterpMode('rife');
-      onChangeRifeEngineMode('hybrid_webgpu_ifnet');
       onChangeSubframeCascadeEnabled(true);
       onChangeSubframeCascadeMode('3x');
     }
@@ -175,13 +163,13 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold tracking-tight text-white">AI Enhancement</h3>
+                <h3 className="text-base font-bold tracking-tight text-white">Video Enhancement</h3>
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white/12 text-white border border-white/25">
                   {activeFpsBadge}
                 </span>
               </div>
               <p className="text-xs text-neutral-400">
-                Управление плавностью кадров и AI-апскейлом в реальном времени
+                Интерполяция кадров, масштабирование и коррекция изображения
               </p>
             </div>
           </div>
@@ -240,7 +228,7 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
             <div className="flex items-center gap-2.5">
               <Zap className="w-4 h-4 text-white" />
               <div>
-                <div className="text-sm font-semibold text-white">AI Frame Interpolation</div>
+                <div className="text-sm font-semibold text-white">Интерполяция кадров</div>
                 <div className="text-[11px] text-neutral-400">
                   Генерация промежуточных кадров (экран {detectedDisplayHz} Гц)
                 </div>
@@ -259,16 +247,15 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
             </button>
           </div>
 
-          {/* Mode Selector: Auto | RIFE 4.15 | MEMC Optical Flow | Hybrid */}
+          {/* Mode Selector: RIFE ONNX | MEMC Optical Flow | RIFE Cascade */}
           <div className="space-y-1.5">
             <div className="text-[11px] font-medium text-neutral-400">Режим интерполяции</div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
               {(
                 [
-                  { id: 'auto', label: 'Auto' },
-                  { id: 'rife', label: 'RIFE 4.15' },
+                  { id: 'rife', label: 'RIFE ONNX' },
                   { id: 'memc', label: 'MEMC Flow' },
-                  { id: 'hybrid', label: 'Hybrid' }
+                  { id: 'cascade', label: 'RIFE + Cascade' }
                 ] as const
               ).map((item) => {
                 const active =
@@ -307,6 +294,7 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
                     onClick={() => {
                       if (!interpEnabled || interpMode === 'off') {
                         onToggleInterpEnabled(true);
+                        if (interpMode === 'off') onChangeInterpMode('rife');
                       }
                       onChangeTargetFps(opt.value);
                     }}
@@ -324,15 +312,15 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
           </div>
         </div>
 
-        {/* 3. AI Super Resolution */}
+        {/* 3. GPU Upscaling */}
         <div className="rounded-2xl bg-[#141414] border border-white/10 p-4 space-y-3.5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
               <Layers className="w-4 h-4 text-white" />
               <div>
-                <div className="text-sm font-semibold text-white">AI Super Resolution</div>
+                <div className="text-sm font-semibold text-white">Масштабирование на GPU</div>
                 <div className="text-[11px] text-neutral-400">
-                  Повышение чёткости и масштабирование разрешения
+                  Шейдерное масштабирование и повышение чёткости
                 </div>
               </div>
             </div>
@@ -349,16 +337,16 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
             </button>
           </div>
 
-          {/* Target Resolution: Auto | FHD | QHD | 4K */}
+          {/* Upscale factor; resulting pixel resolution depends on source and display */}
           <div className="space-y-1.5">
-            <div className="text-[11px] font-medium text-neutral-400">Целевое разрешение</div>
+            <div className="text-[11px] font-medium text-neutral-400">Коэффициент масштаба</div>
             <div className="grid grid-cols-4 gap-1.5">
               {(
                 [
-                  { factor: 'auto', label: 'Auto' },
-                  { factor: 1.5, label: 'FHD' },
-                  { factor: 2.0, label: 'QHD' },
-                  { factor: 4.0, label: '4K' }
+                  { factor: 'auto', label: 'Авто' },
+                  { factor: 1.5, label: '1,5×' },
+                  { factor: 2.0, label: '2×' },
+                  { factor: 4.0, label: '4×' }
                 ] as const
               ).map((item) => {
                 const active = upscaleEnabled && upscaleFactor === item.factor;
@@ -383,16 +371,16 @@ export const PlayerAiBottomSheet: React.FC<PlayerAiBottomSheetProps> = ({
             </div>
           </div>
 
-          {/* Mode: Balanced | Performance | Quality | Anime */}
+          {/* Shader-based upscaling methods */}
           <div className="space-y-1.5">
             <div className="text-[11px] font-medium text-neutral-400">Режим масштабирования</div>
             <div className="grid grid-cols-4 gap-1.5">
               {(
                 [
-                  { mode: 'gsr', label: 'Balanced' },
-                  { mode: 'fsr', label: 'Performance' },
-                  { mode: 'cinema', label: 'Quality' },
-                  { mode: 'anime4k', label: 'Anime' }
+                  { mode: 'gsr', label: 'GSR' },
+                  { mode: 'fsr', label: 'FSR' },
+                  { mode: 'cinema', label: 'Cinema' },
+                  { mode: 'anime4k', label: 'Anime4K' }
                 ] as const
               ).map((item) => {
                 const active = upscaleEnabled && upscaleMode === item.mode;

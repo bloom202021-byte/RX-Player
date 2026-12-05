@@ -772,7 +772,7 @@ export const ExpertSettingsView: React.FC<ExpertSettingsViewProps> = ({
         </div>
 
         {/* ============================================================
-            SECTION C: Qualcomm Adreno GPU & WebCodecs
+            SECTION C: Qualcomm Adreno GPU
         ============================================================ */}
         <div
           className="rounded-2xl overflow-hidden"
@@ -791,7 +791,7 @@ export const ExpertSettingsView: React.FC<ExpertSettingsViewProps> = ({
                 <Cpu className="w-4 h-4" />
               </div>
               <div>
-                <div className="text-sm font-bold">Qualcomm Adreno GPU & WebCodecs</div>
+                <div className="text-sm font-bold">Qualcomm Adreno GPU</div>
                 <div className="text-xs" style={{ color: 'var(--text-sub)' }}>
                   {detectedGpuInfo.modelLabel} • GMEM Tile Cache • FP16 ALU • True10 HDR • ЭКО-Холод
                 </div>
@@ -909,9 +909,9 @@ export const ExpertSettingsView: React.FC<ExpertSettingsViewProps> = ({
                   }}
                 >
                   <div>
-                    <div className="text-xs font-semibold">Холодный ЭКО-режим (Анти-нагрев)</div>
+                    <div className="text-xs font-semibold">Эко-режим обработки</div>
                     <div className="text-[11px]" style={{ color: 'var(--text-sub)' }}>
-                      Снижение тепловыделения GPU до 65%
+                      Снижает разрешение; в авто-режиме ограничивает FPS до 60
                     </div>
                   </div>
                   <span className="text-xs font-bold">{ecoThermalMode ? 'ON' : 'OFF'}</span>
@@ -935,7 +935,7 @@ export const ExpertSettingsView: React.FC<ExpertSettingsViewProps> = ({
                   }}
                 >
                   <div>
-                    <div className="text-xs font-semibold">Adreno Thermal Guard</div>
+                    <div className="text-xs font-semibold">Автоадаптация нагрузки</div>
                     <div className="text-[11px]" style={{ color: 'var(--text-sub)' }}>
                       {liveStats.degradationReason}
                     </div>
@@ -1414,7 +1414,9 @@ export const ExpertSettingsView: React.FC<ExpertSettingsViewProps> = ({
                   style={{ background: 'var(--surface-elevated)', border: '1px solid var(--border-soft)' }}
                 >
                   <div style={{ color: 'var(--text-sub)' }}>Выходной FPS</div>
-                  <div className="text-sm font-bold font-mono">{liveStats.actualRenderFps}</div>
+                  <div className="text-sm font-bold font-mono">
+                    {liveStats.actualRenderFps > 0 ? liveStats.actualRenderFps : '—'}
+                  </div>
                 </div>
                 <div
                   className="p-2.5 rounded-xl"

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rex-player-memc-v3.1';
+const CACHE_NAME = 'rex-player-memc-v4-offline-rife';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -13,7 +13,11 @@ const ASSETS_TO_CACHE = [
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE).catch(() => {}))
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await cache.addAll(ASSETS_TO_CACHE).catch(() => {});
+      // The WebAssembly runtime is large but required for offline RIFE inference.
+      await cache.add('/ort-wasm/ort-wasm-simd-threaded.jsep.wasm').catch(() => {});
+    })
   );
 });
 
@@ -27,31 +31,59 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
+  if (
+    event.request.method === 'HEAD' &&
+    url.origin === self.location.origin &&
+    url.pathname === '/ort-wasm/ort-wasm-simd-threaded.jsep.wasm'
+  ) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(
+          new Request(url.href, { method: 'GET' })
+        );
+        if (!cached) return fetch(event.request);
+        return new Response(null, {
+          status: cached.status,
+          statusText: cached.statusText,
+          headers: cached.headers
+        });
+      })
+    );
+    return;
+  }
+  if (event.request.method !== 'GET') return;
+
   if (
     (url.protocol !== 'http:' && url.protocol !== 'https:') ||
     url.origin !== self.location.origin ||
-    url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/ort-wasm/') ||
-    url.pathname.endsWith('.wasm') ||
-    url.pathname.startsWith('/@') ||
-    url.pathname.startsWith('/src/') ||
-    url.pathname.startsWith('/node_modules/') ||
+    (url.pathname.startsWith('/api/') && url.pathname !== '/api/models/rife') ||
+    url.pathname.startsWith('/__vite') ||
     event.request.headers.get('range')
   ) {
     return;
   }
 
   event.respondWith(
-    fetch(event.request)
-      .then((response) => {
+    (async () => {
+      try {
+        const response = await fetch(event.request);
         if (response && response.status === 200 && response.type === 'basic') {
           const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          event.waitUntil(
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {})
+          );
         }
         return response;
-      })
-      .catch(() => caches.match(event.request))
+      } catch {
+        const cached = await caches.match(event.request);
+        if (cached) return cached;
+        if (event.request.mode === 'navigate') {
+          const appShell = await caches.match('/');
+          if (appShell) return appShell;
+        }
+        throw new Error('Offline resource is not cached');
+      }
+    })()
   );
 });

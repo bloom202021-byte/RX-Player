@@ -1,6 +1,8 @@
 node_modules/
 build/
 dist/
+public/models/*.onnx
+public/ort-wasm/
 coverage/
 .DS_Store
 *.log

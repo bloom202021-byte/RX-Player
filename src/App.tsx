@@ -53,6 +53,7 @@ import {
   Plus,
   Link
 } from 'lucide-react';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import {
   SubtitleCue,
   VideoBookmark,
@@ -91,14 +92,12 @@ import {
   InterpolationMultiplierMode,
   PerformanceProfileMode,
   ProcessingResolutionMode,
-  RifeEngineMode,
   SystemCompatibilityReport,
   OnnxModelValidationResult,
   DiagnosticStageRecord,
   EngineStatusIndicator
 } from './ai/rifeOnnxEngine';
 import {
-  WebCodecsFrameExtractor,
   AdrenoPerformanceGovernor,
   resolveCanonicalTargetFps,
   resolveProcessingDimensions,
@@ -110,7 +109,7 @@ import {
   computeDemoKeyframeIndex,
   isSoftwareWebGLRenderer,
   LivePerformanceStatistics
-} from './ai/webCodecsPipeline';
+} from './ai/videoProcessingPipeline';
 import { VideoEnhancementPanel } from './ai/VideoEnhancementPanel';
 import { PlayerAiBottomSheet, UnifiedAiProfileId } from './components/PlayerAiBottomSheet';
 import { ExpertSettingsView } from './components/ExpertSettingsView';
@@ -183,7 +182,8 @@ async function initializeBundledRifeModel(
   engine: RifeOnnxEngine,
   backend: ComputeBackendChoice,
   onStageUpdate: (stages: DiagnosticStageRecord[]) => void,
-  onDownloadProgress?: (receivedBytes: number, totalBytes: number) => void
+  onDownloadProgress?: (receivedBytes: number, totalBytes: number) => void,
+  compatibilityReport?: SystemCompatibilityReport
 ): Promise<OnnxModelValidationResult> {
   const cached = await loadCachedOnnxModel();
   if (cached && cached.buffer.byteLength >= 1024 * 1024) {
@@ -191,7 +191,8 @@ async function initializeBundledRifeModel(
       cached.buffer,
       cached.info.name,
       backend,
-      onStageUpdate
+      onStageUpdate,
+      compatibilityReport
     );
     if (cachedResult.valid && cachedResult.warmupOutputVerified) return cachedResult;
   }
@@ -201,7 +202,8 @@ async function initializeBundledRifeModel(
     buffer,
     DEFAULT_RIFE_ONNX_NAME,
     backend,
-    onStageUpdate
+    onStageUpdate,
+    compatibilityReport
   );
   if (result.valid && result.warmupOutputVerified) {
     await saveOnnxModelToCache(
@@ -223,8 +225,23 @@ async function initializeBundledRifeModel(
 
 const STAGE_W = 960;
 const STAGE_H = 540;
+const interpolationModeLabel = (mode: 'off' | 'blend' | 'optical' | 'rife'): string => {
+  switch (mode) {
+    case 'rife':
+      return 'RIFE';
+    case 'optical':
+      return 'MEMC';
+    case 'blend':
+      return 'RIFE + MEMC';
+    default:
+      return 'Нативный FPS';
+  }
+};
 const FLOW_COLS = 96;
 const FLOW_ROWS = 54;
+const NativeImmersiveMode = registerPlugin<{
+  setFullscreenImmersive(options: { enabled: boolean }): Promise<void>;
+}>('ImmersiveMode');
 
 // Generate 16x16x16 3D LUT packed into a 256x16 RGBA 2D texture strip
 const generateBuiltInLutStrip = (
@@ -787,7 +804,7 @@ export default function App() {
   const isVideoFallbackActive =
     !isDemoTestActive && (videoOutputMode === 'video_fallback' || webglContextLost);
 
-  // Advanced AI Frame Interpolation (RIFE ONNX Runtime Web + WebCodecs + Adreno Governor) state
+  // Advanced AI Frame Interpolation (RIFE ONNX Runtime Web + Adreno Governor) state
   const [interpMultiplierMode, setInterpMultiplierMode] = useState<InterpolationMultiplierMode>(
     initCfg.interpMultiplierMode || 'auto'
   );
@@ -797,14 +814,8 @@ export default function App() {
   const [processingResMode, setProcessingResMode] = useState<ProcessingResolutionMode>(
     initCfg.processingResMode || 'auto'
   );
-  const [rifeEngineMode, setRifeEngineMode] = useState<RifeEngineMode>(
-    initCfg.rifeEngineMode || 'hybrid_webgpu_ifnet'
-  );
   const [autoPerfScaling, setAutoPerfScaling] = useState<boolean>(
     initCfg.autoPerfScaling ?? true
-  );
-  const [useWebCodecsDecoder, setUseWebCodecsDecoder] = useState<boolean>(
-    initCfg.useWebCodecsDecoder ?? true
   );
   const [compatibilityReport, setCompatibilityReport] = useState<SystemCompatibilityReport | null>(null);
   const [onnxValidation, setOnnxValidation] = useState<OnnxModelValidationResult | null>(null);
@@ -814,24 +825,22 @@ export default function App() {
   const [modelLoadStatusText, setModelLoadStatusText] = useState<string>('Initializing Model');
   const [hasCachedCustomModel, setHasCachedCustomModel] = useState<boolean>(false);
   const [liveEnhancementStats, setLiveEnhancementStats] = useState<LivePerformanceStatistics>({
-    originalFps: 24,
-    targetFps: 60,
-    actualRenderFps: 60,
-    activeMultiplier: 2,
-    inferenceTimeMs: 0.42,
-    frameLatencyMs: 0.65,
+    originalFps: 0,
+    targetFps: 0,
+    actualRenderFps: 0,
+    activeMultiplier: 1,
+    inferenceTimeMs: 0,
+    frameLatencyMs: 0,
     audioDriftMs: 0,
-    activeBackend: 'webgpu',
-    processingResolution: '1280×720',
+    activeBackend: 'pending',
+    processingResolution: '—',
     droppedFrames: 0,
-    webCodecsActive: true,
     degradationLevel: 0,
     degradationReason: 'Полная производительность',
-    engineStatus: 'Model Ready'
+    engineStatus: 'Initializing Model'
   });
 
   const rifeOnnxEngineRef = useRef<RifeOnnxEngine | null>(null);
-  const webCodecsExtractorRef = useRef<WebCodecsFrameExtractor | null>(null);
   const adrenoGovernorRef = useRef<AdrenoPerformanceGovernor | null>(null);
   const onnxFrameARef = useRef<HTMLCanvasElement | null>(null);
   const onnxFrameBRef = useRef<HTMLCanvasElement | null>(null);
@@ -839,15 +848,13 @@ export default function App() {
   const onnxSynthReadyRef = useRef<boolean>(false);
   const onnxPairKeyRef = useRef<string>('');
   const onnxLastRequestedKeyRef = useRef<string>('');
+  const onnxHasFramePairRef = useRef(false);
   const onnxInferenceEpochRef = useRef<number>(0);
   const lastOnnxInferenceMsRef = useRef<number>(0);
   const govDegradationLevelRef = useRef<0 | 1 | 2 | 3>(0);
   const actualRenderFpsRef = useRef<number>(60);
   if (!rifeOnnxEngineRef.current) {
     rifeOnnxEngineRef.current = new RifeOnnxEngine();
-  }
-  if (!webCodecsExtractorRef.current) {
-    webCodecsExtractorRef.current = new WebCodecsFrameExtractor();
   }
   if (!adrenoGovernorRef.current) {
     adrenoGovernorRef.current = new AdrenoPerformanceGovernor();
@@ -1059,18 +1066,12 @@ export default function App() {
 
   const upscaleFactorLabel =
     upscaleFactor === 'auto'
-      ? `Авто (${
-          effectiveUpscaleFactor === 4.0
-            ? '4K UHD'
-            : effectiveUpscaleFactor === 2.0
-            ? 'QHD 2K'
-            : 'FHD+'
-        } • ${effectiveUpscaleFactor}x)`
+      ? `Авто (${effectiveUpscaleFactor}×)`
       : upscaleFactor === 1.5
-      ? 'FHD+ (1.5x)'
+      ? '1,5×'
       : upscaleFactor === 2.0
-      ? 'QHD 2K (2.0x)'
-      : '4K UHD (4.0x)';
+      ? '2×'
+      : '4×';
 
   // Automatic persistence of all user settings to localStorage (debounced to prevent synchronous main-thread stalls during slider drags)
   useEffect(() => {
@@ -1154,9 +1155,7 @@ export default function App() {
       interpMultiplierMode,
       performanceProfile,
       processingResMode,
-      rifeEngineMode,
       autoPerfScaling,
-      useWebCodecsDecoder,
       lastActiveVideoId
     };
     const timer = window.setTimeout(() => {
@@ -1243,9 +1242,7 @@ export default function App() {
     interpMultiplierMode,
     performanceProfile,
     processingResMode,
-    rifeEngineMode,
     autoPerfScaling,
-    useWebCodecsDecoder,
     lastActiveVideoId
   ]);
 
@@ -1310,6 +1307,7 @@ export default function App() {
     splitCompareMode,
     manualSubframePhase,
     aspectMode,
+    isFullscreen,
     videoBrightness,
     videoContrast,
     videoSaturation,
@@ -1335,9 +1333,7 @@ export default function App() {
     interpMultiplierMode,
     performanceProfile,
     processingResMode,
-    rifeEngineMode,
-    autoPerfScaling,
-    useWebCodecsDecoder
+    autoPerfScaling
   });
 
   useEffect(() => {
@@ -1383,6 +1379,7 @@ export default function App() {
       splitCompareMode,
       manualSubframePhase,
       aspectMode,
+      isFullscreen,
       videoBrightness,
       videoContrast,
       videoSaturation,
@@ -1408,9 +1405,7 @@ export default function App() {
       interpMultiplierMode,
       performanceProfile,
       processingResMode,
-      rifeEngineMode,
-      autoPerfScaling,
-      useWebCodecsDecoder
+      autoPerfScaling
     };
     forceRedrawRef.current = true;
   }, [
@@ -1456,6 +1451,7 @@ export default function App() {
     splitCompareMode,
     manualSubframePhase,
     aspectMode,
+    isFullscreen,
     videoBrightness,
     videoContrast,
     videoSaturation,
@@ -1481,9 +1477,7 @@ export default function App() {
     interpMultiplierMode,
     performanceProfile,
     processingResMode,
-    rifeEngineMode,
-    autoPerfScaling,
-    useWebCodecsDecoder
+    autoPerfScaling
   ]);
 
   // Audio Context & nodes ref (5-band EQ + DynamicsCompressorNode + Voice Filter + Crossfeed + AnalyserNode)
@@ -1559,7 +1553,8 @@ export default function App() {
             if (!cancelled && total > 0) {
               setModelLoadProgress(Math.min(70, Math.round((received / total) * 70)));
             }
-          }
+          },
+          report
         );
       } catch (err) {
         if (cancelled) return;
@@ -1615,8 +1610,12 @@ export default function App() {
         setModelLoadStatusText(`Чтение и валидация файла ${file.name}...`);
         const buf = await file.arrayBuffer();
         setModelLoadProgress(55);
-        const res = await engine.initAndValidateModel(buf, file.name, gpuBackendMode, (stages) =>
-          setDiagnosticStages(stages)
+        const res = await engine.initAndValidateModel(
+          buf,
+          file.name,
+          gpuBackendMode,
+          (stages) => setDiagnosticStages(stages),
+          compatibilityReport || undefined
         );
         setOnnxValidation(res);
         setDiagnosticStages(res.stages);
@@ -1637,7 +1636,6 @@ export default function App() {
             buf
           );
           setHasCachedCustomModel(true);
-          setRifeEngineMode('onnx_runtime_rife');
           setModelLoadStatusText(
             `Model Ready: ${file.name} (${res.executionProvider.toUpperCase()} • ${res.warmupInferenceMs} мс)`
           );
@@ -1655,7 +1653,7 @@ export default function App() {
         showToast(`Не удалось загрузить .onnx файл: ${msg}`);
       }
     },
-    [gpuBackendMode, showToast]
+    [compatibilityReport, gpuBackendMode, showToast]
   );
 
   const handleDownloadOnnxUrl = useCallback(
@@ -1704,8 +1702,12 @@ export default function App() {
           bytes.byteOffset + bytes.byteLength
         ) as ArrayBuffer;
         setModelLoadProgress(85);
-        const res = await engine.initAndValidateModel(arrayBuf, fileName, gpuBackendMode, (stages) =>
-          setDiagnosticStages(stages)
+        const res = await engine.initAndValidateModel(
+          arrayBuf,
+          fileName,
+          gpuBackendMode,
+          (stages) => setDiagnosticStages(stages),
+          compatibilityReport || undefined
         );
         setOnnxValidation(res);
         setDiagnosticStages(res.stages);
@@ -1726,7 +1728,6 @@ export default function App() {
             arrayBuf
           );
           setHasCachedCustomModel(true);
-          setRifeEngineMode('onnx_runtime_rife');
           setModelLoadStatusText(
             `Model Ready: ${fileName} (${res.executionProvider.toUpperCase()} • ${res.warmupInferenceMs} мс)`
           );
@@ -1743,7 +1744,7 @@ export default function App() {
         showToast(`Ошибка скачивания ONNX: ${msg}`);
       }
     },
-    [gpuBackendMode, showToast]
+    [compatibilityReport, gpuBackendMode, showToast]
   );
 
   const handleReloadEmbeddedOnnx = useCallback(async () => {
@@ -1757,7 +1758,8 @@ export default function App() {
         setDiagnosticStages,
         (received, total) => {
           if (total > 0) setModelLoadProgress(Math.min(70, Math.round((received / total) * 70)));
-        }
+        },
+        compatibilityReport || undefined
       );
       setOnnxValidation(res);
       setDiagnosticStages(res.stages);
@@ -1779,7 +1781,7 @@ export default function App() {
       setModelLoadProgress(null);
       setIsRunningDiagnostics(false);
     }
-  }, [gpuBackendMode, showToast]);
+  }, [compatibilityReport, gpuBackendMode, showToast]);
 
   const handleClearCachedOnnx = useCallback(async () => {
     await clearCachedOnnxModel();
@@ -1802,7 +1804,8 @@ export default function App() {
         setDiagnosticStages,
         (received, total) => {
           if (total > 0) setModelLoadProgress(Math.min(70, Math.round((received / total) * 70)));
-        }
+        },
+        report
       );
       setOnnxValidation(res);
       setDiagnosticStages(res.stages);
@@ -1824,7 +1827,7 @@ export default function App() {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(`Ошибка при выполнении диагностики: ${msg}`);
     }
-  }, [gpuBackendMode, showToast]);
+  }, [compatibilityReport, gpuBackendMode, showToast]);
 
   const triggerSeekFeedback = useCallback((label: string) => {
     setSeekFeedback(label);
@@ -2596,6 +2599,7 @@ export default function App() {
       } else if (videoRef.current && hasLoadedVideo) {
         seekResetPendingRef.current = true;
         onnxSynthReadyRef.current = false;
+        onnxHasFramePairRef.current = false;
         onnxPairKeyRef.current = '';
         onnxLastRequestedKeyRef.current = '';
         onnxInferenceEpochRef.current += 1;
@@ -2702,6 +2706,7 @@ export default function App() {
     estimatedFrameIntervalMsRef.current = 41.667; // Exact 24.0 FPS source cadence
     lastKeyframeUploadPerfNowRef.current = performance.now();
     onnxSynthReadyRef.current = false;
+    onnxHasFramePairRef.current = false;
     onnxPairKeyRef.current = '';
     onnxLastRequestedKeyRef.current = '';
     onnxInferenceEpochRef.current += 1;
@@ -2858,6 +2863,7 @@ export default function App() {
       lastPresentedFramesRef.current = -1;
       estimatedFrameIntervalMsRef.current = 41.6667 / Math.max(0.25, playbackRate || 1.0);
       onnxSynthReadyRef.current = false;
+      onnxHasFramePairRef.current = false;
       onnxPairKeyRef.current = '';
       onnxLastRequestedKeyRef.current = '';
       onnxInferenceEpochRef.current += 1;
@@ -5635,7 +5641,6 @@ export default function App() {
     let cachedLutStrip: Uint8Array | null = null;
     let cachedLutStripKey = '';
     let lastUploadedOnnxKey = '';
-    let onnxHasFramePair = false;
 
     const pushKeyframeFn = (
       source: HTMLVideoElement | HTMLCanvasElement,
@@ -5776,7 +5781,8 @@ export default function App() {
         govDegradationLevelRef.current,
         cfg.autoPerfScaling
       );
-      const effectiveMode =
+        const effectiveAspectMode = cfg.isFullscreen ? 'contain' : cfg.aspectMode;
+        const effectiveMode =
         !cfg.interpEnabled || govResolution.bypassInterpolation ? 'off' : cfg.interpMode;
 
       // Fractional Frame-Pacing Accumulator:
@@ -5888,8 +5894,7 @@ export default function App() {
       ) => {
         const rifeEngine = rifeOnnxEngineRef.current;
         if (
-          effectiveMode === 'off' ||
-          (cfg.rifeEngineMode !== 'onnx_runtime_rife' && cfg.gpuBackendMode !== 'wasm') ||
+          effectiveMode !== 'rife' ||
           !rifeEngine ||
           !rifeEngine.isReady ||
           rifeEngine.isBusy
@@ -5976,18 +5981,18 @@ export default function App() {
           stagingCanvas.height = vh;
         }
 
-        if (cfg.aspectMode !== 'fill') {
+        if (effectiveAspectMode !== 'fill') {
           const dispW = outCanvas?.clientWidth || vw;
           const dispH = outCanvas?.clientHeight || vh;
           const canvasAspect = dispW > 0 && dispH > 0 ? dispW / dispH : vw / vh;
           const videoAspect = vw / vh;
-          if (cfg.aspectMode === 'contain') {
+            if (effectiveAspectMode === 'contain') {
             if (videoAspect > canvasAspect) {
               uvScaleY = videoAspect / canvasAspect;
             } else {
               uvScaleX = canvasAspect / videoAspect;
             }
-          } else if (cfg.aspectMode === 'cover') {
+            } else if (effectiveAspectMode === 'cover') {
             if (videoAspect > canvasAspect) {
               uvScaleX = canvasAspect / videoAspect;
             } else {
@@ -6131,8 +6136,7 @@ export default function App() {
         const onnxDemoInferAlpha = cfg.manualSubframePhase !== null ? cfg.manualSubframePhase : 0.5;
         const demoPairBaseKey = `demo:${demoFrameCounter}`;
         if (
-          effectiveMode !== 'off' &&
-          (cfg.rifeEngineMode === 'onnx_runtime_rife' || cfg.gpuBackendMode === 'wasm') &&
+          effectiveMode === 'rife' &&
           (didUploadNewKeyframe || onnxPairKeyRef.current !== `${demoPairBaseKey}:${onnxDemoInferAlpha.toFixed(2)}`)
         ) {
           dispatchOnnxInferenceForPair(demoPairBaseKey, onnxDemoInferAlpha, vw, vh, (ctxA, ctxB, inferW, inferH) => {
@@ -6147,7 +6151,7 @@ export default function App() {
               ctxB.drawImage(tempOff, 0, 0, inferW, inferH);
             }
           });
-          onnxHasFramePair = true;
+          onnxHasFramePairRef.current = true;
         }
       } else if (videoRef.current && cfg.hasLoadedVideo) {
         const vid = videoRef.current;
@@ -6179,18 +6183,18 @@ export default function App() {
         activeVh = vh;
 
         // Compute shader UV aspect scale matching actual displayed canvas aspect
-        if (cfg.aspectMode !== 'fill' && vw > 0 && vh > 0) {
+        if (effectiveAspectMode !== 'fill' && vw > 0 && vh > 0) {
           const dispW = outCanvas?.clientWidth || vw;
           const dispH = outCanvas?.clientHeight || vh;
           const canvasAspect = dispW > 0 && dispH > 0 ? dispW / dispH : vw / vh;
           const videoAspect = vw / vh;
-          if (cfg.aspectMode === 'contain') {
+          if (effectiveAspectMode === 'contain') {
             if (videoAspect > canvasAspect) {
               uvScaleY = videoAspect / canvasAspect;
             } else {
               uvScaleX = canvasAspect / videoAspect;
             }
-          } else if (cfg.aspectMode === 'cover') {
+          } else if (effectiveAspectMode === 'cover') {
             if (videoAspect > canvasAspect) {
               uvScaleX = canvasAspect / videoAspect;
             } else {
@@ -6319,15 +6323,7 @@ export default function App() {
           const updatedSig = `vid:${sigTime.toFixed(4)}:${currentDecodedFrames}:${isFlowNeeded}:${isRifeActive}:${cfg.showSadHeatmap}:${targetFlowCols}x${targetFlowRows}:${maxShiftVal.toFixed(5)}:${cfg.sceneCutProtection}:${adrenoOptVal}`;
 
           try {
-            // WebCodecs VideoFrame extraction path with deterministic frame.close() cleanup
-            const wcExtractor = webCodecsExtractorRef.current;
-            if (cfg.useWebCodecsDecoder && wcExtractor) {
-              if (resetHist) wcExtractor.reset();
-              wcExtractor.captureAndConsumeVideoFrame(vid, (_source, _tsUs, _usedWc) => {
-                // VideoFrame validated & tracked; GPU texture upload proceeds below and frame.close() runs in finally
-              });
-            }
-
+            // Upload the decoded HTMLVideoElement frame to the processing pipeline.
             pushKeyframeFn(
               vid,
               vw,
@@ -6348,14 +6344,13 @@ export default function App() {
               onnxPairKeyRef.current = '';
               onnxLastRequestedKeyRef.current = '';
               onnxInferenceEpochRef.current += 1;
-              onnxHasFramePair = false;
+              onnxHasFramePairRef.current = false;
             }
 
             const vidPairBaseKey = `vid:${sigTime.toFixed(4)}`;
             const vidInferAlpha = cfg.manualSubframePhase !== null ? cfg.manualSubframePhase : 0.5;
             if (
-              effectiveMode !== 'off' &&
-              (cfg.rifeEngineMode === 'onnx_runtime_rife' || cfg.gpuBackendMode === 'wasm')
+              effectiveMode === 'rife'
             ) {
               const procDims = resolveProcessingDimensions(
                 vw,
@@ -6385,7 +6380,7 @@ export default function App() {
                   cB.height = inferH;
                 }
                 cB.getContext('2d')?.drawImage(vid, 0, 0, inferW, inferH);
-                onnxHasFramePair = false;
+                onnxHasFramePairRef.current = false;
               } else {
                 const ctxA = cA.getContext('2d');
                 if (ctxA) {
@@ -6400,7 +6395,7 @@ export default function App() {
                   cB.height = inferH;
                 }
                 cB.getContext('2d')?.drawImage(vid, 0, 0, inferW, inferH);
-                onnxHasFramePair = true;
+                onnxHasFramePairRef.current = true;
                 dispatchOnnxInferenceForPair(vidPairBaseKey, vidInferAlpha, vw, vh, (_ctxA, _ctxB) => {
                   // onnxFrameARef and onnxFrameBRef are already shifted unconditionally to (T-1, T)
                 });
@@ -6467,9 +6462,8 @@ export default function App() {
         // Re-trigger ONNX inference if user paused & scrubbed manualSubframePhase on a valid pair
         if (
           !didUploadNewKeyframe &&
-          onnxHasFramePair &&
-          effectiveMode !== 'off' &&
-          (cfg.rifeEngineMode === 'onnx_runtime_rife' || cfg.gpuBackendMode === 'wasm') &&
+          onnxHasFramePairRef.current &&
+          effectiveMode === 'rife' &&
           onnxFrameARef.current &&
           onnxFrameBRef.current
         ) {
@@ -6612,8 +6606,6 @@ export default function App() {
         ? `demo:${demoFrameCounter}:${(cfg.manualSubframePhase !== null ? cfg.manualSubframePhase : 0.5).toFixed(2)}`
         : `vid:${(lastUploadedRvfcMediaTime >= 0 ? lastUploadedRvfcMediaTime : lastDecodedVideoTimeRef.current).toFixed(4)}:${(cfg.manualSubframePhase !== null ? cfg.manualSubframePhase : 0.5).toFixed(2)}`;
       const useOnnxTexNow = shouldUseOnnxSynthTexture({
-        rifeEngineMode: cfg.rifeEngineMode,
-        gpuBackendMode: cfg.gpuBackendMode,
         shaderMode,
         alpha,
         onnxReady: Boolean(onnxSynthReadyRef.current && onnxSynthCanvasRef.current),
@@ -6990,9 +6982,7 @@ export default function App() {
           stageAH: curAnimeH,
           needStageAPostPass,
           isFp16: isFp16Now,
-          hasOnnxUploadTex: Boolean(
-            cfg.rifeEngineMode === 'onnx_runtime_rife' || cfg.gpuBackendMode === 'wasm'
-          ),
+          hasOnnxUploadTex: effectiveMode === 'rife',
           onnxW: curSubW,
           onnxH: curSubH
         });
@@ -7236,8 +7226,7 @@ export default function App() {
               : null;
           const dropped = vidQ ? vidQ.droppedVideoFrames : 0;
           const rifeEngine = rifeOnnxEngineRef.current;
-          const isOnnxActive =
-            cfg.rifeEngineMode === 'onnx_runtime_rife' || cfg.gpuBackendMode === 'wasm';
+          const isOnnxActive = effectiveMode === 'rife';
           const inferMs =
             isOnnxActive && lastOnnxInferenceMsRef.current > 0
               ? lastOnnxInferenceMsRef.current
@@ -7255,7 +7244,8 @@ export default function App() {
                   procLatencyAvgRef.current,
                   screenHz,
                   audioDriftMs,
-                  cfg.autoPerfScaling
+                  cfg.autoPerfScaling,
+                  isOnnxActive
                 )
               : {
                   degradationLevel: govDegradationLevelRef.current,
@@ -7311,22 +7301,27 @@ export default function App() {
 
           const measuredRenderFps = isActivelyPlaying
             ? Math.max(1, Math.min(240, actualRenderFpsRef.current || screenHz))
-            : effectiveMode !== 'off'
-            ? screenHz
-            : srcFps;
+            : 0;
 
           setLiveEnhancementStats({
             originalFps: resolvedTarget.canonicalSourceFps,
-            targetFps: resolvedTarget.targetFps,
+            targetFps:
+              effectiveMode !== 'off'
+                ? govResolution.effectiveFps
+                : resolvedTarget.canonicalSourceFps,
             actualRenderFps: measuredRenderFps,
-            activeMultiplier: effectiveMode !== 'off' ? resolvedTarget.multiplier : 1,
+            activeMultiplier:
+              effectiveMode !== 'off'
+                ? Number(
+                    (govResolution.effectiveFps / resolvedTarget.canonicalSourceFps).toFixed(1)
+                  )
+                : 1,
             inferenceTimeMs: govState.inferenceTimeMs,
             frameLatencyMs: govState.frameLatencyMs,
             audioDriftMs: govState.audioDriftMs,
             activeBackend,
             processingResolution: procDims.label,
             droppedFrames: dropped || govState.droppedFrames,
-            webCodecsActive: Boolean(cfg.useWebCodecsDecoder && webCodecsExtractorRef.current?.isWebCodecsActive),
             degradationLevel: govState.degradationLevel,
             degradationReason: govState.degradationReason,
             engineStatus
@@ -8467,9 +8462,7 @@ export default function App() {
     setInterpMultiplierMode(def.interpMultiplierMode);
     setPerformanceProfile(def.performanceProfile);
     setProcessingResMode(def.processingResMode);
-    setRifeEngineMode(def.rifeEngineMode);
     setAutoPerfScaling(def.autoPerfScaling);
-    setUseWebCodecsDecoder(def.useWebCodecsDecoder);
     if (adrenoGovernorRef.current) {
       adrenoGovernorRef.current.reset();
     }
@@ -8785,7 +8778,13 @@ export default function App() {
   // Sync native fullscreen change events
   useEffect(() => {
     const onFsChange = () => {
-      if (document.fullscreenElement) {
+      // Android WebView does not reliably implement the element Fullscreen API.
+      // Native fullscreen is driven by toggleFullscreen + the immersive plugin;
+      // do not let a WebView fullscreenchange(false) cancel that state.
+      if (Capacitor.isNativePlatform()) return;
+
+      const fullscreen = Boolean(document.fullscreenElement);
+      if (fullscreen) {
         setIsFullscreen(true);
         revealFsControls();
       } else {
@@ -8802,12 +8801,18 @@ export default function App() {
     if (!isFullscreen) {
       setIsFullscreen(true);
       revealFsControls();
-      if (!document.fullscreenElement) {
-        stageContainerRef.current.requestFullscreen?.().catch(() => {});
+      if (Capacitor.isNativePlatform()) {
+        void NativeImmersiveMode.setFullscreenImmersive({ enabled: true }).catch(() => {});
+      } else if (!document.fullscreenElement) {
+        stageContainerRef.current
+          .requestFullscreen?.({ navigationUI: 'hide' })
+          .catch(() => stageContainerRef.current?.requestFullscreen?.().catch(() => {}));
       }
     } else {
       setIsFullscreen(false);
-      if (document.fullscreenElement) {
+      if (Capacitor.isNativePlatform()) {
+        void NativeImmersiveMode.setFullscreenImmersive({ enabled: false }).catch(() => {});
+      } else if (document.fullscreenElement) {
         document.exitFullscreen?.().catch(() => {});
       }
     }
@@ -8994,11 +8999,14 @@ export default function App() {
       setInterpMode('rife');
       setTargetFps('auto');
       setPerformanceProfile('balanced');
+      setEcoThermalMode(false);
       setUpscaleEnabled(true);
       setUpscaleMode('gsr');
       setUpscaleFactor('auto');
       setUpscaleSharpness(0.55);
       setUpscaleDenoise(0.15);
+      setHdrEnabled(false);
+      setDebandEnabled(false);
     } else if (profile === 'performance') {
       setInterpEnabled(true);
       setInterpMode('optical');
@@ -9006,6 +9014,8 @@ export default function App() {
       setPerformanceProfile('performance');
       setEcoThermalMode(true);
       setUpscaleEnabled(false);
+      setHdrEnabled(false);
+      setDebandEnabled(false);
     } else if (profile === 'balanced') {
       setInterpEnabled(true);
       setInterpMode('rife');
@@ -9017,6 +9027,8 @@ export default function App() {
       setUpscaleFactor(1.5);
       setUpscaleSharpness(0.6);
       setUpscaleDenoise(0.15);
+      setHdrEnabled(false);
+      setDebandEnabled(false);
     } else if (profile === 'quality') {
       setInterpEnabled(true);
       setInterpMode('rife');
@@ -9029,17 +9041,21 @@ export default function App() {
       setUpscaleSharpness(0.75);
       setUpscaleDenoise(0.2);
       setHdrEnabled(true);
+      setDebandEnabled(false);
     } else if (profile === 'anime') {
       setInterpEnabled(true);
       setInterpMode('rife');
       setTargetFps(60);
       setPerformanceProfile('quality');
+      setEcoThermalMode(false);
       setUpscaleEnabled(true);
       setUpscaleMode('anime4k');
       setUpscaleFactor(2.0);
       setUpscaleSharpness(0.85);
       setUpscaleDenoise(0.35);
       setDebandStrength(50);
+      setDebandEnabled(true);
+      setHdrEnabled(false);
     }
     forceRedrawRef.current = true;
   };
@@ -9755,9 +9771,9 @@ export default function App() {
                 {(
                   [
                     { id: 'auto', title: 'Auto', desc: 'Умный баланс' },
-                    { id: 'performance', title: 'Performance', desc: 'Экономия заряда' },
-                    { id: 'balanced', title: 'Balanced', desc: '60 FPS + FHD' },
-                    { id: 'quality', title: 'Quality', desc: 'RIFE 120 FPS + 4K' },
+                    { id: 'performance', title: 'Performance', desc: 'Сниженная нагрузка' },
+                    { id: 'balanced', title: 'Balanced', desc: 'Цель 60 FPS · масштаб 1,5×' },
+                    { id: 'quality', title: 'Quality', desc: 'Цель 120 FPS · масштаб 4×' },
                     { id: 'anime', title: 'Anime', desc: 'Чёткие контуры' },
                   ] as const
                 ).map((prof) => (
@@ -10113,10 +10129,12 @@ export default function App() {
                     </div>
                     <div>
                       <div className="rex-serif font-bold text-base">Качество видео и AI-улучшение</div>
-                      <div className="text-xs mt-0.5" style={{ color: 'var(--text-sub)' }}>
-                        {interpEnabled ? `${effectiveTargetFps} FPS` : 'Нативный FPS'} •{' '}
+              <div className="text-xs mt-0.5" style={{ color: 'var(--text-sub)' }}>
+                        {interpEnabled && interpMode !== 'off'
+                          ? `${interpolationModeLabel(interpMode)} ${effectiveTargetFps} FPS`
+                          : 'Нативный FPS'} •{' '}
                         {upscaleEnabled ? `${upscaleModeLabel} (${upscaleFactorLabel})` : 'Апскейл выкл'} •{' '}
-                        {hdrEnabled ? 'HDR10' : 'SDR'}
+                        {hdrEnabled ? 'HDR-тонмаппинг вкл.' : 'HDR-тонмаппинг выкл.'}
                       </div>
                     </div>
                   </div>
@@ -10291,18 +10309,6 @@ export default function App() {
             computeBackend: gpuBackendMode,
             onChangeComputeBackend: (backend) => {
               setGpuBackendMode(backend);
-              if (backend === 'wasm') {
-                setRifeEngineMode('onnx_runtime_rife');
-              }
-              forceRedrawRef.current = true;
-            },
-            rifeEngineMode,
-            onChangeRifeEngineMode: (mode) => {
-              setRifeEngineMode(mode);
-              if (!interpEnabled || interpMode === 'off') {
-                setInterpEnabled(true);
-                setInterpMode('rife');
-              }
               forceRedrawRef.current = true;
             },
             autoPerfScaling,
@@ -10311,11 +10317,6 @@ export default function App() {
               if (!enabled && adrenoGovernorRef.current) {
                 adrenoGovernorRef.current.reset();
               }
-              forceRedrawRef.current = true;
-            },
-            useWebCodecsDecoder,
-            onToggleWebCodecsDecoder: (enabled) => {
-              setUseWebCodecsDecoder(enabled);
               forceRedrawRef.current = true;
             },
             compatibilityReport,
@@ -10603,7 +10604,7 @@ export default function App() {
             playsInline
             preload="auto"
             className={`absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-200 ${
-              aspectMode === 'contain'
+              isFullscreen || aspectMode === 'contain'
                 ? 'object-contain'
                 : aspectMode === 'cover'
                 ? 'object-cover'
@@ -10722,7 +10723,10 @@ export default function App() {
               </span>
               <span className="px-2.5 py-1 rounded-lg bg-zinc-950/85 text-white font-mono-code text-[11px] font-bold border border-white/15">
                 {upscaleEnabled ? `${upscaleModeLabel} ${effectiveUpscaleFactor}x • ` : ''}
-                AI {effectiveTargetFps} FPS {hdrEnabled ? '• HDR' : ''}
+                {interpEnabled && interpMode !== 'off'
+                  ? `${interpolationModeLabel(interpMode)} ${effectiveTargetFps} FPS`
+                  : 'Нативный FPS'}
+                {hdrEnabled ? ' • HDR tone mapping' : ''}
               </span>
             </div>
           )}
@@ -10809,8 +10813,8 @@ export default function App() {
                 <span>
                   {videoNativeRes} •{' '}
                   {interpEnabled && interpMode !== 'off'
-                    ? `${interpMode === 'rife' ? 'AI ' : ''}${effectiveTargetFps} FPS`
-                    : 'SDR'}
+                    ? `${interpolationModeLabel(interpMode)} ${effectiveTargetFps} FPS`
+                    : 'Нативный FPS'}
                 </span>
               </span>
             </div>
@@ -10869,7 +10873,7 @@ export default function App() {
                       <span>•</span>
                       <span className="text-white font-semibold">
                         {interpEnabled && interpMode !== 'off'
-                          ? `${interpMode === 'rife' ? 'RIFE ' : 'MEMC '}${effectiveTargetFps} FPS`
+                          ? `${interpolationModeLabel(interpMode)} ${effectiveTargetFps} FPS`
                           : 'Нативный FPS'}
                       </span>
                       {upscaleEnabled && (
@@ -11119,10 +11123,10 @@ export default function App() {
 
                       <div className="grid grid-cols-4 gap-1 bg-white/10 p-1 rounded-full">
                         {([
-                          { factor: 'auto' as const, label: `Авто (${effectiveUpscaleFactor}x)` },
-                          { factor: 1.5 as const, label: 'FHD+ 1.5x' },
-                          { factor: 2.0 as const, label: 'QHD 2K' },
-                          { factor: 4.0 as const, label: '4K UHD' }
+                          { factor: 'auto' as const, label: `Авто (${effectiveUpscaleFactor}×)` },
+                          { factor: 1.5 as const, label: '1,5×' },
+                          { factor: 2.0 as const, label: '2×' },
+                          { factor: 4.0 as const, label: '4×' }
                         ]).map((item) => (
                           <button
                             key={String(item.factor)}
@@ -12296,19 +12300,6 @@ export default function App() {
             setInterpEnabled(mode !== 'off');
             forceRedrawRef.current = true;
           }}
-          rifeEngineMode={rifeEngineMode}
-          onChangeRifeEngineMode={(mode) => {
-            setRifeEngineMode(mode);
-            if (
-              mode === 'onnx_runtime_rife' &&
-              rifeOnnxEngineRef.current &&
-              !rifeOnnxEngineRef.current.isReady &&
-              !isRunningDiagnostics
-            ) {
-              void handleRunDiagnostics();
-            }
-            forceRedrawRef.current = true;
-          }}
           subframeCascadeEnabled={subframeCascadeEnabled}
           onChangeSubframeCascadeEnabled={(enabled) => {
             setSubframeCascadeEnabled(enabled);
@@ -13087,9 +13078,9 @@ export default function App() {
                   <div className="p-3.5 rounded-2xl flex flex-col gap-2.5" style={{ background: 'var(--surface-card)' }}>
                     <div className="flex items-center justify-between">
                       <div>
-                        <div className="font-bold">GPU Супер-разрешение (Super Resolution)</div>
+                        <div className="font-bold">GPU-апскейлер</div>
                         <div className="text-xs" style={{ color: 'var(--text-sub)' }}>
-                          9-Tap направленный апскейлинг с анти-рингингом и подавлением шума сжатия до 4K UHD
+                          Шейдерное масштабирование и повышение чёткости; итоговое разрешение зависит от источника и экрана
                         </div>
                       </div>
                       <input
@@ -13130,10 +13121,10 @@ export default function App() {
                     <div className="rex-segmented">
                       {(
                         [
-                          { factor: 'auto' as const, label: `Авто (${effectiveUpscaleFactor}x)` },
-                          { factor: 1.5 as const, label: 'FHD+ 1.5x' },
-                          { factor: 2.0 as const, label: 'QHD 2K' },
-                          { factor: 4.0 as const, label: '4K UHD' }
+                          { factor: 'auto' as const, label: `Авто (${effectiveUpscaleFactor}×)` },
+                          { factor: 1.5 as const, label: '1,5×' },
+                          { factor: 2.0 as const, label: '2×' },
+                          { factor: 4.0 as const, label: '4×' }
                         ]
                       ).map((item) => (
                         <button
@@ -13272,7 +13263,7 @@ export default function App() {
 
                   <div>
                     <div className="flex items-center justify-between text-xs mb-1">
-                      <label className="font-bold">Целевая частота кадров MEMC</label>
+                      <label className="font-bold">Целевая частота интерполяции</label>
                       <span className="font-mono-code font-bold" style={{ color: 'var(--text-main)' }}>
                         {effectiveTargetFps} FPS {targetFps === 'auto' ? `(Авто • экран ${detectedDisplayHz} Гц)` : ''}
                       </span>
@@ -13290,6 +13281,8 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setTargetFps(item.id);
+                            setInterpEnabled(true);
+                            if (interpMode === 'off') setInterpMode('rife');
                             forceRedrawRef.current = true;
                           }}
                           className={`rex-seg-btn ${targetFps === item.id ? 'active' : ''}`}
@@ -13836,13 +13829,13 @@ export default function App() {
                   <div className="p-4 rounded-2xl" style={{ background: 'var(--surface-card)' }}>
                     <div className="rex-serif font-black text-lg">REX Player v3.0.0</div>
                     <div className="text-xs mt-1" style={{ color: 'var(--text-sub)' }}>
-                      Material You Video Player • Optical Flow MEMC + Secondary Sub-Frame Cascade FBO • GPU Super Resolution • HDR10
+                      Material You Video Player • RIFE ONNX + Optical-Flow MEMC • GPU Shader Upscaling • HDR Tone Mapping
                     </div>
                     <div className="mt-3 text-xs leading-relaxed space-y-1.5" style={{ color: 'var(--text-main)' }}>
-                      <div>• Многопроходная интерполяция MEMC 60/90/120/144 FPS + Каскадная рекурсия промежуточных суб-кадров (Pass 2A Anchor FBO I₀.₅ + Pass 2B Secondary Sub-Frame Cascade 2x/3x/4x)</div>
+                      <div>• Интерполяция RIFE ONNX и оптическим потоком; целевая частота и каскад промежуточных кадров настраиваются отдельно</div>
                       <div>• Контроль когерентности векторов и защита быстрых сцен (Symmetric SAD + инспектор фазы α = 0.00 / 0.25 / 0.50 / 0.75 / 1.00)</div>
-                      <div>• GPU Апскейлер видео 1.5x / 2.0x / 4.0x 4K UHD (Snapdragon GSR, FSR/CAS, Anime4K, Кино + De-block)</div>
-                      <div>• Аппаратный тонмаппинг HDR10 (ACES Filmic + расширение охвата Rec.2020)</div>
+                      <div>• GPU-шейдерное масштабирование 1,5× / 2× / 4× (GSR, FSR, Anime4K, Cinema); итоговый размер зависит от источника и экрана</div>
+                      <div>• HDR-тонмаппинг на GPU (ACES Filmic)</div>
                       <div>• Парсер внешних субтитров .SRT / .VTT и 5-полосный эквалайзер Web Audio API</div>
                     </div>
                   </div>
