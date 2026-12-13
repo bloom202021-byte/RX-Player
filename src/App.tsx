@@ -8075,18 +8075,6 @@ export default function App() {
 
         addedVideos.push(newVideo);
 
-        // Save binary File/Blob into IndexedDB so next app launch binds it immediately
-        void saveVideoToVault({
-          id: stableId,
-          title: file.name,
-          blob: file,
-          fps: 24,
-          duration: 0,
-          size: sizeStr,
-          sourceLabel: folderSource,
-          addedAt: Date.now()
-        });
-
         // Generate video frame thumbnail preview icon asynchronously
         generateVideoThumbnail(url, stableId);
       });

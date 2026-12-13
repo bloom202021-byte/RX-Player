@@ -7,6 +7,7 @@ export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss()],
     resolve: {
+      conditions: ['module', 'browser', 'development|production', 'onnxruntime-web-use-extern-wasm'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },

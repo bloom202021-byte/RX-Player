@@ -1155,6 +1155,7 @@ export class RifeOnnxEngine {
   private unified6Buf: Float32Array | null = null;
   private split0Buf: Float32Array | null = null;
   private split1Buf: Float32Array | null = null;
+  private readonly timestepBuf = new Float32Array(1);
 
   constructor() {
     this.prepCanvas0 = document.createElement('canvas');
@@ -1729,6 +1730,7 @@ export class RifeOnnxEngine {
       const hw = w * h;
       const inv255 = 1.0 / 255.0;
       const clampedAlpha = Math.max(0.0, Math.min(1.0, alpha));
+      this.timestepBuf[0] = clampedAlpha;
 
       const layout = this.validationResult.inputLayout;
       const inputNames = this.validationResult.inputNames;
@@ -1752,8 +1754,8 @@ export class RifeOnnxEngine {
             buf[c3 + i] = rgba1[p] * inv255;
             buf[c4 + i] = rgba1[p + 1] * inv255;
             buf[c5 + i] = rgba1[p + 2] * inv255;
-            buf[c6 + i] = clampedAlpha;
           }
+          buf.fill(clampedAlpha, c6);
           feeds[inputNames[0]] = new ort.Tensor('float32', buf, [1, 7, h, w]);
         } else if (layout === 'unified_6ch_t' && this.unified6Buf) {
           const imageInput = this.validationResult.inputTensors.find(
@@ -1781,7 +1783,7 @@ export class RifeOnnxEngine {
           feeds[imageInput.name] = new ort.Tensor('float32', buf, [1, 6, h, w]);
           feeds[timestepInput.name] = new ort.Tensor(
             'float32',
-            new Float32Array([clampedAlpha]),
+            this.timestepBuf,
             timestepInput.shape.length === 0 ? [] : [1]
           );
         } else if (layout === 'unified_6ch' && this.unified6Buf) {
@@ -1818,7 +1820,7 @@ export class RifeOnnxEngine {
           feeds[inputNames[0]] = new ort.Tensor('float32', b0, [1, 3, h, w]);
           feeds[inputNames[1]] = new ort.Tensor('float32', b1, [1, 3, h, w]);
           if (layout === 'split_img0_img1_t' && inputNames.length >= 3) {
-            feeds[inputNames[2]] = new ort.Tensor('float32', new Float32Array([clampedAlpha]), [1]);
+            feeds[inputNames[2]] = new ort.Tensor('float32', this.timestepBuf, [1]);
           }
         }
 

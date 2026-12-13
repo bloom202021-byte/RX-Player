@@ -610,10 +610,30 @@ export async function loadVideosFromVault(): Promise<CachedVideoRecord[]> {
   try {
     const db = await openMediaVaultDb();
     const records = await new Promise<CachedVideoRecord[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_VIDEOS, 'readonly');
-      const req = tx.objectStore(STORE_VIDEOS).getAll();
-      req.onsuccess = () => resolve((req.result as CachedVideoRecord[]) || []);
+      const tx = db.transaction(STORE_VIDEOS, 'readwrite');
+      const store = tx.objectStore(STORE_VIDEOS);
+      const req = store.getAll();
+      let retainedRecords: CachedVideoRecord[] = [];
+      req.onsuccess = () => {
+        const allRecords = (req.result as CachedVideoRecord[]) || [];
+        for (const record of allRecords) {
+          if (!record.blob) {
+            retainedRecords.push(record);
+          } else if (record.remoteUrl) {
+            const metadata = { ...record };
+            delete metadata.blob;
+            store.put(metadata);
+            retainedRecords.push(metadata);
+          } else {
+            // Older versions stored full local video files in IndexedDB.
+            store.delete(record.id);
+          }
+        }
+      };
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve(retainedRecords);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
     return records.sort((a, b) => b.addedAt - a.addedAt);
   } catch {
