@@ -508,7 +508,7 @@ export function saveUserPresets(presets: UserCustomPreset[]): void {
 
 // ============================================================================
 // IndexedDB Smartphone Media Vault (rex_media_vault_v1)
-// Automatically caches local smartphone video files, directory handles & subtitles
+// Stores stream metadata, directory handles and subtitles.
 // ============================================================================
 
 const DB_NAME = 'rex_media_vault_v1';
@@ -561,7 +561,7 @@ function openMediaVaultDb(): Promise<IDBDatabase> {
   return cachedVaultDbPromise;
 }
 
-export async function saveVideoToVault(record: CachedVideoRecord): Promise<void> {
+export async function saveVideoToVault(record: CachedVideoRecord & { remoteUrl: string; blob?: never }): Promise<void> {
   try {
     const db = await openMediaVaultDb();
     await new Promise<void>((resolve, reject) => {
@@ -581,6 +581,7 @@ export async function updateVideoMetaInVault(
   resolution?: string,
   thumbnailDataUrl?: string
 ): Promise<void> {
+  if (id.startsWith('vault_')) return;
   try {
     const db = await openMediaVaultDb();
     await new Promise<void>((resolve, reject) => {

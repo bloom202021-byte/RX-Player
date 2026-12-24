@@ -1151,6 +1151,7 @@ export class RifeOnnxEngine {
 
   private cachedTensorW = 0;
   private cachedTensorH = 0;
+  private cachedLayout: OnnxModelValidationResult['inputLayout'] | null = null;
   private unified7Buf: Float32Array | null = null;
   private unified6Buf: Float32Array | null = null;
   private split0Buf: Float32Array | null = null;
@@ -1672,10 +1673,11 @@ export class RifeOnnxEngine {
     return failResult;
   }
 
-  private ensureBuffers(w: number, h: number) {
-    if (this.cachedTensorW === w && this.cachedTensorH === h && this.unified7Buf) {
+  private ensureBuffers(w: number, h: number, layout: OnnxModelValidationResult['inputLayout']) {
+    if (this.cachedTensorW === w && this.cachedTensorH === h && this.cachedLayout === layout) {
       return;
     }
+    this.cachedLayout = null;
     this.cachedTensorW = w;
     this.cachedTensorH = h;
     this.prepCanvas0.width = w;
@@ -1687,10 +1689,13 @@ export class RifeOnnxEngine {
     this.outImageData = this.outCtx ? this.outCtx.createImageData(w, h) : null;
 
     const hw = w * h;
-    this.unified7Buf = new Float32Array(7 * hw);
-    this.unified6Buf = new Float32Array(6 * hw);
-    this.split0Buf = new Float32Array(3 * hw);
-    this.split1Buf = new Float32Array(3 * hw);
+    const split = layout === 'split_img0_img1' || layout === 'split_img0_img1_t';
+    this.unified7Buf = layout === 'unified_7ch' ? new Float32Array(7 * hw) : null;
+    this.unified6Buf = layout === 'unified_6ch' || layout === 'unified_6ch_t'
+      ? new Float32Array(6 * hw) : null;
+    this.split0Buf = split ? new Float32Array(3 * hw) : null;
+    this.split1Buf = split ? new Float32Array(3 * hw) : null;
+    this.cachedLayout = layout;
   }
 
   /**
@@ -1716,7 +1721,9 @@ export class RifeOnnxEngine {
     try {
       const w = Math.max(64, Math.floor(procW / 8) * 8);
       const h = Math.max(36, Math.floor(procH / 8) * 8);
-      this.ensureBuffers(w, h);
+      const layout = this.validationResult.inputLayout;
+      if (layout === 'unknown') return null;
+      this.ensureBuffers(w, h, layout);
 
       if (!this.prepCtx0 || !this.prepCtx1 || !this.outCtx || !this.outImageData) {
         return null;
@@ -1732,7 +1739,6 @@ export class RifeOnnxEngine {
       const clampedAlpha = Math.max(0.0, Math.min(1.0, alpha));
       this.timestepBuf[0] = clampedAlpha;
 
-      const layout = this.validationResult.inputLayout;
       const inputNames = this.validationResult.inputNames;
       const outputNames = this.validationResult.outputNames;
       const feeds: Record<string, ort.Tensor> = {};

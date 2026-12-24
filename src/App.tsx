@@ -10190,7 +10190,7 @@ export default function App() {
                     <div>
                       <div className="rex-serif font-bold text-base">О приложении</div>
                       <div className="text-xs mt-0.5" style={{ color: 'var(--text-sub)' }}>
-                        REX Player v3.0.0
+                        REX Player v3.0.2
                       </div>
                     </div>
                   </div>
@@ -12870,7 +12870,7 @@ export default function App() {
                         className="text-[11px] font-mono-code px-2 py-0.5 rounded-full whitespace-nowrap shrink-0"
                         style={{ background: 'var(--surface-pill)', color: 'var(--text-main)' }}
                       >
-                        IndexedDB: {userVideos.length} видео
+                        Медиатека: {userVideos.length} видео
                       </span>
                     </div>
                     <div className="text-xs mb-3" style={{ color: 'var(--text-sub)' }}>
@@ -13815,7 +13815,7 @@ export default function App() {
               {activeModal === 'about' && (
                 <div className="flex flex-col gap-3">
                   <div className="p-4 rounded-2xl" style={{ background: 'var(--surface-card)' }}>
-                    <div className="rex-serif font-black text-lg">REX Player v3.0.0</div>
+                    <div className="rex-serif font-black text-lg">REX Player v3.0.2</div>
                     <div className="text-xs mt-1" style={{ color: 'var(--text-sub)' }}>
                       Material You Video Player • RIFE ONNX + Optical-Flow MEMC • GPU Shader Upscaling • HDR Tone Mapping
                     </div>

@@ -30,11 +30,32 @@ import {
 } from '../src/ai/videoProcessingPipeline';
 import {
   computeSha256Hex,
+  RifeOnnxEngine,
   isValidWasmBinary,
   parseOnnxModelProto,
   resolveOnnxInputLayouts
 } from '../src/ai/rifeOnnxEngine';
 import { buildEmbeddedRifeOnnxModel } from './fixtures/embeddedRifeModel';
+
+test('RIFE reuses only the active input buffers across model and size changes', () => {
+  const engine: RifeOnnxEngine = Object.assign(Object.create(RifeOnnxEngine.prototype), {
+    prepCanvas0: {}, prepCanvas1: {}, outCanvas: {}, outCtx: null
+  });
+  for (const [layout, channels] of [
+    ['unified_6ch_t', [0, 6, 0, 0]], ['unified_7ch', [7, 0, 0, 0]],
+    ['split_img0_img1_t', [0, 0, 3, 3]], ['unified_6ch', [0, 6, 0, 0]],
+    ['split_img0_img1', [0, 0, 3, 3]]
+  ] as const) {
+    for (const w of [64, 128, 64]) {
+      const buffers = () => [engine['unified7Buf'], engine['unified6Buf'], engine['split0Buf'], engine['split1Buf']];
+      engine['ensureBuffers'](w, 40, layout);
+      const before = buffers();
+      assert.deepEqual(before.map(b => b?.length ?? 0), channels.map(c => c * w * 40));
+      engine['ensureBuffers'](w, 40, layout);
+      buffers().forEach((b, i) => assert.equal(b, before[i]));
+    }
+  }
+});
 
 test('serverUrlGuard blocks loopback, private, link-local, metadata, and IPv4-mapped IPv6 addresses', () => {
   const blocked = [
